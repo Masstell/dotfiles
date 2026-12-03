@@ -1,0 +1,146 @@
+// Offline tests for the arbiter provider's live context window: which n_ctx
+// it picks from the catalog, and that it re-registers when the served model or
+// its n_ctx changes. The arbiter is faked (global fetch), pi is a stub.
+// No model calls, no keys needed. Run: ./context-eval.sh
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+let pass = 0;
+let fail = 0;
+function check(name: string, ok: boolean, detail: unknown = "") {
+  if (ok) pass++; else fail++;
+  console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `  -- ${String(detail)}`}`);
+}
+
+// The cache path is fixed at import, so point the agent dir at a temp folder first.
+const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctx-eval-"));
+process.env.PI_CODING_AGENT_DIR = agentDir;
+delete process.env.PI_ARBITER_CTX;
+const cacheFile = path.join(agentDir, "sessions", ".arbiter-ctx.json");
+
+const { default: registerArbiter, pickContext } = await import("../extensions/arbiter-provider.ts");
+
+const QWEN = "Qwen3.8-27B";
+const GEMMA = "gemma-4";
+const entry = (id: string, loaded: boolean, n_ctx?: number) =>
+  ({ id, status: { value: loaded ? "loaded" : "unloaded" }, meta: n_ctx ? { n_ctx } : null });
+const empty = { last: "", ctx: {} as Record<string, number> };
+
+// ---- pickContext
+check("served + loaded -> its n_ctx",
+  pickContext([entry(QWEN, true, 131072)], QWEN, empty)?.ctx === 131072);
+check("served unloaded, cached -> cache, not the swap model that is loaded",
+  pickContext([entry(QWEN, false), entry(GEMMA, true, 8192)], QWEN, { last: QWEN, ctx: { [QWEN]: 131072 } })?.ctx === 131072);
+check("served unknown -> loaded entry is the guess",
+  pickContext([entry(GEMMA, true, 65536)], "", empty)?.source === "loaded");
+check("nothing loaded, cache.last -> cached",
+  pickContext([entry(QWEN, false)], "", { last: QWEN, ctx: { [QWEN]: 98304 } })?.ctx === 98304);
+check("nothing loaded, no cache -> null (keep current)",
+  pickContext([entry(QWEN, false)], "", empty) === null);
+check("absurd n_ctx ignored",
+  pickContext([entry(QWEN, true, 12)], QWEN, empty) === null);
+check("non-integer n_ctx ignored",
+  pickContext([entry(QWEN, true, "lots" as any)], QWEN, empty) === null);
+
+// ---- live behaviour, with a fake arbiter and a stub pi
+let catalog: any[] = [];
+let fetches = 0;
+(globalThis as any).fetch = async (url: string) => {
+  fetches++;
+  if (!String(url).endsWith("/v1/models")) throw new Error(`unexpected fetch ${url}`);
+  return { ok: true, json: async () => ({ data: catalog }) };
+};
+
+function stubPi() {
+  const handlers: Record<string, Function[]> = {};
+  const windows: number[] = [];
+  const notes: string[] = [];
+  const pi = {
+    registerProvider: (_name: string, cfg: any) => windows.push(cfg.models[0].contextWindow),
+    on: (ev: string, fn: Function) => ((handlers[ev] ||= []).push(fn)),
+  };
+  const ctx = { model: { provider: "arbiter", id: "default" }, ui: { notify: (m: string) => notes.push(m) } };
+  const emit = async (ev: string, event: any) => {
+    let out: any;
+    for (const fn of handlers[ev] || []) out = await fn(event, ctx);
+    return out;
+  };
+  return { pi, windows, notes, emit, handlers };
+}
+const reply = (responseModel: string, provider = "arbiter") =>
+  ({ message: { role: "assistant", provider, model: "default", responseModel } });
+
+const secrets = { arbiterKey: "k" } as any;
+
+// 1. GPU busy at startup, no cache: fallback, then the real window after the first reply.
+fs.rmSync(cacheFile, { force: true });
+catalog = [entry(QWEN, false)];
+let s = stubPi();
+await registerArbiter(s.pi, secrets);
+check("busy GPU, no cache: starts on the 32768 fallback", s.windows.at(-1) === 32768, s.windows);
+catalog = [entry(QWEN, true, 131072)];
+await s.emit("message_end", reply(QWEN));
+check("after first reply: re-registered at the served model's n_ctx", s.windows.at(-1) === 131072, s.windows);
+check("user told about the change", s.notes.some((n) => n.includes("32768 → 131072")), s.notes);
+check("confirmed n_ctx cached to sessions/", JSON.parse(fs.readFileSync(cacheFile, "utf8")).ctx[QWEN] === 131072);
+
+// 2. Same model, same n_ctx: no re-register.
+let before = s.windows.length;
+await s.emit("message_end", reply(QWEN));
+check("unchanged window: no re-register", s.windows.length === before, s.windows);
+
+// 3. Operator swaps the default mid-run: next reply comes from a new model.
+catalog = [entry(QWEN, false), entry("Qwen4-32B", true, 262144)];
+await s.emit("message_end", reply("Qwen4-32B"));
+check("default swapped mid-run: follows the new model", s.windows.at(-1) === 262144, s.windows);
+
+// 4. A swap key's model is loaded while we're idle: the input refresh keeps
+//    the served model's cached window instead of the swap model's.
+catalog = [entry("Qwen4-32B", false), entry(GEMMA, true, 8192)];
+const r = await s.emit("input", { text: "hi" });
+check("input handler passes the prompt through", r?.action === "continue", JSON.stringify(r));
+check("swap model loaded: keeps the served model's window", s.windows.at(-1) === 262144, s.windows);
+
+// 5. Another provider's reply is ignored.
+before = fetches;
+await s.emit("message_end", reply("gpt-x", "openai"));
+check("non-arbiter reply: no catalog fetch", fetches === before);
+
+// 6. Steer typed mid-stream: no refresh.
+before = fetches;
+await s.emit("input", { text: "wait", streamingBehavior: "steer" });
+check("mid-stream steer: no catalog fetch", fetches === before);
+
+// 7. Arbiter unreachable: keeps the current window, doesn't throw.
+(globalThis as any).fetch = async () => { throw new Error("ECONNREFUSED"); };
+before = s.windows.length;
+await s.emit("message_end", reply(QWEN));
+check("arbiter unreachable: window kept", s.windows.length === before, s.windows);
+(globalThis as any).fetch = async (url: string) => ({ ok: true, json: async () => ({ data: catalog }) });
+
+// 8. New launch while the GPU is busy: opens at the cached window, not 32k.
+catalog = [entry("Qwen4-32B", false)];
+s = stubPi();
+await registerArbiter(s.pi, secrets);
+check("busy GPU, cached: new launch opens at the last confirmed window", s.windows.at(-1) === 262144, s.windows);
+
+// 9. A tampered cache value is ignored.
+fs.writeFileSync(cacheFile, JSON.stringify({ last: QWEN, ctx: { [QWEN]: 1e12 } }));
+s = stubPi();
+await registerArbiter(s.pi, secrets);
+check("tampered cache: falls back to 32768", s.windows.at(-1) === 32768, s.windows);
+
+// 10. PI_ARBITER_CTX pins it: no hooks, no fetch.
+process.env.PI_ARBITER_CTX = "65536";
+before = fetches;
+s = stubPi();
+await registerArbiter(s.pi, secrets);
+check("PI_ARBITER_CTX: pinned window", s.windows.at(-1) === 65536 && s.windows.length === 1, s.windows);
+check("PI_ARBITER_CTX: no live hooks", !s.handlers.message_end && !s.handlers.input);
+delete process.env.PI_ARBITER_CTX;
+
+fs.rmSync(agentDir, { recursive: true, force: true });
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

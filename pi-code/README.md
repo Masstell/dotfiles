@@ -15,7 +15,7 @@ pi-code/
 │   ├── index.ts               entry point; wires the modules below
 │   ├── secrets.ts             reads the keys pi.sh hands over on fd 3
 │   ├── arbiter.ts             arbiter client: Bearer auth, retry/backoff past its 600 s wait
-│   ├── arbiter-provider.ts    provider "arbiter", model "default"
+│   ├── arbiter-provider.ts    provider "arbiter", model "default"; live context window
 │   ├── classifier-core.ts     classifier decision logic (shared with the eval)
 │   ├── bash-classifier.ts     tool_call hook: gates bash, fails closed
 │   ├── advisor.ts             ask_advisor tool + /advisor command
@@ -62,6 +62,14 @@ installer (re-run by the 30-minute update timer whenever the repo changes):
 - sets `defaultProvider: arbiter`, `defaultModel: default`, and
   `httpIdleTimeoutMs ≥ 900000` in `~/.pi/agent/settings.json` (pi's default
   300 s abandons requests the arbiter would still serve).
+
+The context window follows the arbiter's catalog (`meta.n_ctx`) instead of
+being read once at launch: after every reply, pi looks up the model that
+actually served it, and before every prompt it checks again, so a model the
+operator swaps in mid-session is picked up. While the GPU is busy and nothing
+is loaded, it uses the last confirmed window
+(`~/.pi/agent/sessions/.arbiter-ctx.json`), and only falls back to 32768 when
+it has never seen one. `PI_ARBITER_CTX=<tokens>` pins it and turns this off.
 
 Keys go in `~/.dotfiles/.env` (or `~/.config/pi-agent/env`):
 
@@ -415,6 +423,7 @@ cd eval
 ./memory-eval.sh           # project memory: recall, restraint, write checks (offline)
 ./workflow-eval.sh         # plan-mode allowlist, lint on real files, task list, undo (offline)
 ./routines-eval.sh         # cron, scheduling, routine signing, the runner end to end (offline)
+./context-eval.sh          # arbiter context window: catalog pick, live re-register, cache (offline)
 ```
 
 `workflow-eval.sh` also covers the task list and undo (a real restore,

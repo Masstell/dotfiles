@@ -118,7 +118,7 @@ check("mid-stream steer: no catalog fetch", fetches === before);
 before = s.windows.length;
 await s.emit("message_end", reply(QWEN));
 check("arbiter unreachable: window kept", s.windows.length === before, s.windows);
-(globalThis as any).fetch = async (url: string) => ({ ok: true, json: async () => ({ data: catalog }) });
+(globalThis as any).fetch = async (url: string) => { fetches++; return { ok: true, json: async () => ({ data: catalog }) }; };
 
 // 8. New launch while the GPU is busy: opens at the cached window, not 32k.
 catalog = [entry("Qwen4-32B", false)];

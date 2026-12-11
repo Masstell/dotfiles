@@ -113,10 +113,12 @@ before = fetches;
 await s.emit("input", { text: "wait", streamingBehavior: "steer" });
 check("mid-stream steer: no catalog fetch", fetches === before);
 
-// 7. Arbiter unreachable: keeps the current window, doesn't throw.
+// 7. Arbiter unreachable: keeps the current window, doesn't throw. The reply
+//    is from the model already in use (a reply from another model would
+//    rightly switch to that model's cached window).
 (globalThis as any).fetch = async () => { throw new Error("ECONNREFUSED"); };
 before = s.windows.length;
-await s.emit("message_end", reply(QWEN));
+await s.emit("message_end", reply("Qwen4-32B"));
 check("arbiter unreachable: window kept", s.windows.length === before, s.windows);
 (globalThis as any).fetch = async (url: string) => { fetches++; return { ok: true, json: async () => ({ data: catalog }) }; };
 
@@ -139,6 +141,7 @@ s = stubPi();
 await registerArbiter(s.pi, secrets);
 check("PI_ARBITER_CTX: pinned window", s.windows.at(-1) === 65536 && s.windows.length === 1, s.windows);
 check("PI_ARBITER_CTX: no live hooks", !s.handlers.message_end && !s.handlers.input);
+check("PI_ARBITER_CTX: no catalog fetch", fetches === before);
 delete process.env.PI_ARBITER_CTX;
 
 fs.rmSync(agentDir, { recursive: true, force: true });

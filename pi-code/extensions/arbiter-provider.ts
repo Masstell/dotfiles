@@ -13,7 +13,9 @@
 //   - after every reply (message_end), the model that actually served it (responseModel —
 //     the arbiter rewrites `model`) is looked up in the catalog, which also
 //     catches the operator swapping the default mid-run;
-//   - before every prompt, ahead of pi's pre-run compaction check;
+//   - at launch and before every prompt (ahead of pi's pre-run compaction
+//     check), the catalog's loaded model is taken as the default, so a new
+//     default set while pi was idle or closed is picked up before it's used;
 //   - the last confirmed n_ctx per model is remembered across launches, so a
 //     session resumed while nothing is loaded doesn't compact at 32k.
 // A change re-registers the provider; pi rebinds the session's current model
@@ -28,12 +30,17 @@ import type { Secrets } from "./secrets.ts";
 
 const FALLBACK_CTX = 32768;
 
-// Bounds for any n_ctx we act on, from the catalog or the cache file. The
-// cache sits where the agent can write, and a wrong value only moves when
-// compaction happens, but there is no reason to take an absurd one.
-function sane(n: unknown): number {
+// An n_ctx from the arbiter catalog is taken as given: any positive integer.
+function positive(n: unknown): number {
   const v = Number(n);
-  return Number.isInteger(v) && v >= 4096 && v <= 4_194_304 ? v : 0;
+  return Number.isInteger(v) && v > 0 ? v : 0;
+}
+
+// The cache file sits where the agent can write, so a value read back from it
+// has to look like a real window. This check is for the file only.
+function plausible(n: unknown): number {
+  const v = positive(n);
+  return v >= 4096 && v <= 4_194_304 ? v : 0;
 }
 
 // sessions/ is the only part of ~/.pi/agent that persists out of the sandbox
@@ -50,14 +57,19 @@ function readCache(): Cache {
   try {
     const raw = JSON.parse(readFileSync(CACHE_FILE, "utf8"));
     const ctx: Record<string, number> = {};
-    for (const [id, n] of Object.entries(raw?.ctx || {})) if (sane(n)) ctx[id] = Number(n);
+    for (const [id, n] of Object.entries(raw?.ctx || {})) if (plausible(n)) ctx[id] = Number(n);
     return { last: typeof raw?.last === "string" ? raw.last : "", ctx };
   } catch {
     return { last: "", ctx: {} };
   }
 }
 
-function writeCache(c: Cache) {
+// Record one model's confirmed window. Other pi processes share the file, so
+// re-read it just before writing and change only this entry.
+function remember(model: string, n: number): Cache {
+  const c = readCache();
+  c.last = model;
+  c.ctx[model] = n;
   try {
     mkdirSync(dirname(CACHE_FILE), { recursive: true });
     const tmp = `${CACHE_FILE}.${process.pid}.tmp`;
@@ -66,26 +78,37 @@ function writeCache(c: Cache) {
   } catch {
     // Best effort: without the cache the next launch just starts from the catalog.
   }
+  return c;
 }
 
 export type Pick = { ctx: number; model: string; source: "served" | "cached" | "loaded" };
 
-// Which context window applies, given the catalog and the model that served
-// (or last served) us. The served model wins, from the catalog or the cache;
-// the `loaded` entry is only a guess, because it may be a model a swap key
-// brought in briefly. null: nothing to go on, keep what we have.
+// Which context window applies.
+//
+// After a reply, `served` is the model that produced it (responseModel). Only
+// that model's size counts, from the catalog or the cache. If neither has it,
+// null: keep the current window. Whatever else is loaded may be a model a swap
+// key brought in, and taking its size would compact for nothing.
+//
+// Before a prompt or at launch (`served` empty) there is no reply to go on.
+// The catalog marks nothing as "the default", so a swap key's model and a new
+// default look the same. The loaded entry is taken as the default, preferring
+// the last served model if it is among those loaded; the next reply corrects
+// it if it was a swap model. With nothing loaded, the last served model's
+// cached size is used.
 export function pickContext(catalog: any[], served: string, cache: Cache): Pick | null {
   if (served) {
     const entry = catalog.find((m) => m?.id === served);
-    const n = sane(entry?.meta?.n_ctx);
+    const n = positive(entry?.meta?.n_ctx);
     if (n) return { ctx: n, model: served, source: "served" };
-    const c = sane(cache.ctx[served]);
+    const c = plausible(cache.ctx[served]);
     if (c) return { ctx: c, model: served, source: "cached" };
+    return null;
   }
-  const loaded = catalog.find((m) => m?.status?.value === "loaded");
-  const n = sane(loaded?.meta?.n_ctx);
-  if (n) return { ctx: n, model: String(loaded?.id || ""), source: "loaded" };
-  const c = sane(cache.ctx[cache.last]);
+  const loaded = catalog.filter((m) => m?.status?.value === "loaded" && positive(m?.meta?.n_ctx));
+  const pick = loaded.find((m) => m?.id === cache.last) || loaded[0];
+  if (pick) return { ctx: positive(pick.meta.n_ctx), model: String(pick.id || ""), source: "loaded" };
+  const c = plausible(cache.ctx[cache.last]);
   if (c) return { ctx: c, model: cache.last, source: "cached" };
   return null;
 }
@@ -117,25 +140,24 @@ export default async function registerArbiter(pi: any, secrets: Secrets) {
       ],
     });
 
-  // A pin is the user's own choice: any positive whole number is taken as is.
-  const pin = Number(process.env.PI_ARBITER_CTX);
-  const forced = Number.isInteger(pin) && pin > 0 ? pin : 0;
+  // A pin is the user's own choice: any positive number, rounded down.
+  const pin = Math.floor(Number(process.env.PI_ARBITER_CTX));
+  const forced = pin > 0 ? pin : 0;
   if (forced) {
     register(forced);
     return;
   }
 
   let cache = readCache();
-  let current = pickContext(await models(key), cache.last, cache)?.ctx || FALLBACK_CTX;
+  let current = pickContext(await models(key), "", cache)?.ctx || FALLBACK_CTX;
   register(current);
 
   async function refresh(served: string, ctx: any) {
     const catalog = await models(key);
-    const p = pickContext(catalog, served || cache.last, cache);
+    const p = pickContext(catalog, served, cache);
     if (!p) return;
-    if (p.source === "served" && served && (cache.last !== served || cache.ctx[served] !== p.ctx)) {
-      cache = { last: served, ctx: { ...cache.ctx, [served]: p.ctx } };
-      writeCache(cache);
+    if (p.source === "served" && (cache.last !== served || cache.ctx[served] !== p.ctx)) {
+      cache = remember(served, p.ctx);
     }
     if (p.ctx === current) return;
     const was = current;

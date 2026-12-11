@@ -33,14 +33,24 @@ check("served + loaded -> its n_ctx",
   pickContext([entry(QWEN, true, 131072)], QWEN, empty)?.ctx === 131072);
 check("served unloaded, cached -> cache, not the swap model that is loaded",
   pickContext([entry(QWEN, false), entry(GEMMA, true, 8192)], QWEN, { last: QWEN, ctx: { [QWEN]: 131072 } })?.ctx === 131072);
+check("served unloaded, nothing cached -> null, not the swap model that is loaded",
+  pickContext([entry(QWEN, false), entry(GEMMA, true, 8192)], QWEN, empty) === null);
+check("before a prompt: the loaded model beats the last served model's cache",
+  pickContext([entry(QWEN, false), entry("Qwen5", true, 524288)], "", { last: QWEN, ctx: { [QWEN]: 131072 } })?.ctx === 524288);
+check("before a prompt, several loaded: the last served one wins",
+  pickContext([entry(GEMMA, true, 8192), entry(QWEN, true, 131072)], "", { last: QWEN, ctx: {} })?.ctx === 131072);
 check("served unknown -> loaded entry is the guess",
   pickContext([entry(GEMMA, true, 65536)], "", empty)?.source === "loaded");
 check("nothing loaded, cache.last -> cached",
   pickContext([entry(QWEN, false)], "", { last: QWEN, ctx: { [QWEN]: 98304 } })?.ctx === 98304);
 check("nothing loaded, no cache -> null (keep current)",
   pickContext([entry(QWEN, false)], "", empty) === null);
-check("absurd n_ctx ignored",
-  pickContext([entry(QWEN, true, 12)], QWEN, empty) === null);
+check("catalog n_ctx above 4M taken as given",
+  pickContext([entry(QWEN, true, 8_388_608)], QWEN, empty)?.ctx === 8_388_608);
+check("catalog n_ctx below 4096 taken as given",
+  pickContext([entry(QWEN, true, 2048)], QWEN, empty)?.ctx === 2048);
+check("non-positive n_ctx ignored",
+  pickContext([entry(QWEN, true, -1)], QWEN, empty) === null);
 check("non-integer n_ctx ignored",
   pickContext([entry(QWEN, true, "lots" as any)], QWEN, empty) === null);
 
@@ -96,12 +106,26 @@ catalog = [entry(QWEN, false), entry("Qwen4-32B", true, 262144)];
 await s.emit("message_end", reply("Qwen4-32B"));
 check("default swapped mid-run: follows the new model", s.windows.at(-1) === 262144, s.windows);
 
-// 4. A swap key's model is loaded while we're idle: the input refresh keeps
-//    the served model's cached window instead of the swap model's.
-catalog = [entry("Qwen4-32B", false), entry(GEMMA, true, 8192)];
+// 4. The operator sets a new default while we're idle: the input refresh
+//    picks it up before the prompt is sent, ahead of the cached window.
+catalog = [entry("Qwen4-32B", false), entry("Qwen5", true, 524288)];
 const r = await s.emit("input", { text: "hi" });
 check("input handler passes the prompt through", r?.action === "continue", JSON.stringify(r));
-check("swap model loaded: keeps the served model's window", s.windows.at(-1) === 262144, s.windows);
+check("new default loaded while idle: input refresh follows it", s.windows.at(-1) === 524288, s.windows);
+
+// 4b. After a reply, only the served model counts: a swap model that is
+//     loaded doesn't set the window when the served one's size is unknown.
+catalog = [entry("Qwen5", true, 524288)];
+await s.emit("message_end", reply("Qwen5"));
+catalog = [entry("Qwen6", false), entry(GEMMA, true, 8192)];
+before = s.windows.length;
+await s.emit("message_end", reply("Qwen6"));
+check("reply from an unconfirmed model, swap model loaded: window kept", s.windows.length === before, s.windows);
+
+// 4c. Back to Qwen4-32B for the cases below.
+catalog = [entry("Qwen4-32B", true, 262144)];
+await s.emit("message_end", reply("Qwen4-32B"));
+check("reply from the old default: back to its window", s.windows.at(-1) === 262144, s.windows);
 
 // 5. Another provider's reply is ignored.
 before = fetches;
@@ -128,7 +152,24 @@ s = stubPi();
 await registerArbiter(s.pi, secrets);
 check("busy GPU, cached: new launch opens at the last confirmed window", s.windows.at(-1) === 262144, s.windows);
 
+// 8b. New launch after the operator changed the default while pi was closed:
+//     the loaded model's window, not the cached one.
+catalog = [entry("Qwen4-32B", false), entry("Qwen5", true, 524288)];
+s = stubPi();
+await registerArbiter(s.pi, secrets);
+check("new default loaded while closed: launch opens at its window", s.windows.at(-1) === 524288, s.windows);
+
+// 8c. Another pi process writes the cache meanwhile: its entry survives our write.
+const other = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+other.ctx["Other-Model"] = 65536;
+fs.writeFileSync(cacheFile, JSON.stringify(other));
+await s.emit("message_end", reply("Qwen5"));
+const merged = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+check("cache write merges entries from other processes",
+  merged.ctx["Other-Model"] === 65536 && merged.ctx["Qwen5"] === 524288 && merged.last === "Qwen5", JSON.stringify(merged));
+
 // 9. A tampered cache value is ignored.
+catalog = [entry(QWEN, false)];
 fs.writeFileSync(cacheFile, JSON.stringify({ last: QWEN, ctx: { [QWEN]: 1e12 } }));
 s = stubPi();
 await registerArbiter(s.pi, secrets);
@@ -142,6 +183,10 @@ await registerArbiter(s.pi, secrets);
 check("PI_ARBITER_CTX: pinned window", s.windows.at(-1) === 65536 && s.windows.length === 1, s.windows);
 check("PI_ARBITER_CTX: no live hooks", !s.handlers.message_end && !s.handlers.input);
 check("PI_ARBITER_CTX: no catalog fetch", fetches === before);
+process.env.PI_ARBITER_CTX = "65536.7";
+s = stubPi();
+await registerArbiter(s.pi, secrets);
+check("PI_ARBITER_CTX non-integer: rounded down, still pinned", s.windows.at(-1) === 65536 && s.windows.length === 1, s.windows);
 delete process.env.PI_ARBITER_CTX;
 
 fs.rmSync(agentDir, { recursive: true, force: true });

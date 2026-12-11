@@ -67,14 +67,17 @@ The context window follows the arbiter's catalog (`meta.n_ctx`) instead of
 being read once at launch. After every reply, pi looks up the model that
 actually served it and uses that model's window, so a default the operator
 swaps in mid-session is followed; if that model's size isn't known (not
-loaded, never seen), the window stays as it is. At launch and before every
-prompt, pi uses the window of the model the catalog shows as loaded, so a new
-default set while pi was idle or closed is picked up before the prompt is
-sent. The catalog doesn't mark which loaded model is the default, so a model a
-swap key loaded is taken for it until the next reply corrects the window.
-While nothing is loaded, it uses the last confirmed window
-(`~/.pi/agent/sessions/.arbiter-ctx.json`), and only falls back to 32768 when
-it has never seen one. `PI_ARBITER_CTX=<tokens>` pins it and turns this off.
+loaded, never seen), the window stays as it is. Before a reply
+there is only a guess: the catalog doesn't mark which loaded model is the
+default, so a model a swap key loaded looks the same as a new default. A guess
+may only raise the window, never lower it, because a window that's too small
+makes pi compact, which can't be undone, while one that's too big just costs
+one overflow that pi recovers from. So at launch pi takes the larger of the
+loaded model's window and the last confirmed one
+(`~/.pi/agent/sessions/.arbiter-ctx.json`); before each prompt a bigger
+loaded model raises it; and a smaller window only takes effect once a reply
+from that model confirms it. With nothing loaded and nothing confirmed yet it
+falls back to 32768. `PI_ARBITER_CTX=<tokens>` pins it and turns this off.
 
 Keys go in `~/.dotfiles/.env` (or `~/.config/pi-agent/env`):
 

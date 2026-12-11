@@ -22,6 +22,7 @@
 // to the new definition by itself (no setModel, no model-change entry).
 // PI_ARBITER_CTX pins the window and turns all of this off.
 
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -72,7 +73,9 @@ function remember(model: string, n: number): Cache {
   c.ctx[model] = n;
   try {
     mkdirSync(dirname(CACHE_FILE), { recursive: true });
-    const tmp = `${CACHE_FILE}.${process.pid}.tmp`;
+    // Not the pid: under bwrap --unshare-pid every pi has the same one, and
+    // they share this directory.
+    const tmp = `${CACHE_FILE}.${randomUUID()}.tmp`;
     writeFileSync(tmp, JSON.stringify(c) + "\n", { mode: 0o600 });
     renameSync(tmp, CACHE_FILE);
   } catch {
@@ -92,10 +95,11 @@ export type Pick = { ctx: number; model: string; source: "served" | "cached" | "
 //
 // Before a prompt or at launch (`served` empty) there is no reply to go on.
 // The catalog marks nothing as "the default", so a swap key's model and a new
-// default look the same. The loaded entry is taken as the default, preferring
-// the last served model if it is among those loaded; the next reply corrects
-// it if it was a swap model. With nothing loaded, the last served model's
-// cached size is used.
+// default look the same. This returns the loaded entry as a guess, preferring
+// the last served model if it is among those loaded; with nothing loaded, the
+// last served model's cached size. A guess may only RAISE the window (see
+// registerArbiter): lowering it would make pi compact, which can't be undone,
+// so only a confirmed reply lowers it.
 export function pickContext(catalog: any[], served: string, cache: Cache): Pick | null {
   if (served) {
     const entry = catalog.find((m) => m?.id === served);
@@ -148,8 +152,14 @@ export default async function registerArbiter(pi: any, secrets: Secrets) {
     return;
   }
 
+  // Launch: the largest of the guesses (the loaded model, the last confirmed
+  // window). Too large is recoverable (pi compacts and retries on overflow);
+  // too small compacts a resumed session for nothing.
   let cache = readCache();
-  let current = pickContext(await models(key), "", cache)?.ctx || FALLBACK_CTX;
+  let current = Math.max(
+    pickContext(await models(key), "", cache)?.ctx || 0,
+    plausible(cache.ctx[cache.last]),
+  ) || FALLBACK_CTX;
   register(current);
 
   async function refresh(served: string, ctx: any) {
@@ -160,6 +170,7 @@ export default async function registerArbiter(pi: any, secrets: Secrets) {
       cache = remember(served, p.ctx);
     }
     if (p.ctx === current) return;
+    if (!served && p.ctx < current) return; // a guess never lowers the window
     const was = current;
     current = p.ctx;
     register(current);

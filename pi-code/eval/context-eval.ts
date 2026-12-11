@@ -113,6 +113,13 @@ const r = await s.emit("input", { text: "hi" });
 check("input handler passes the prompt through", r?.action === "continue", JSON.stringify(r));
 check("new default loaded while idle: input refresh follows it", s.windows.at(-1) === 524288, s.windows);
 
+// 4a. A smaller swap model is loaded before the next prompt: a guess never
+//     lowers the window (that would compact the session for nothing).
+catalog = [entry("Qwen5", false), entry(GEMMA, true, 8192)];
+before = s.windows.length;
+await s.emit("input", { text: "next" });
+check("smaller swap model loaded before a prompt: window kept", s.windows.length === before && s.windows.at(-1) === 524288, s.windows);
+
 // 4b. After a reply, only the served model counts: a swap model that is
 //     loaded doesn't set the window when the served one's size is unknown.
 catalog = [entry("Qwen5", true, 524288)];
@@ -158,6 +165,13 @@ catalog = [entry("Qwen4-32B", false), entry("Qwen5", true, 524288)];
 s = stubPi();
 await registerArbiter(s.pi, secrets);
 check("new default loaded while closed: launch opens at its window", s.windows.at(-1) === 524288, s.windows);
+
+// 8b'. Launch with only a smaller swap model loaded: the cached window wins.
+catalog = [entry("Qwen5", false), entry(GEMMA, true, 8192)];
+s = stubPi();
+await registerArbiter(s.pi, secrets);
+check("launch with a smaller swap model loaded: opens at the cached window", s.windows.at(-1) === 262144, s.windows);
+catalog = [entry("Qwen4-32B", false), entry("Qwen5", true, 524288)];
 
 // 8c. Another pi process writes the cache meanwhile: its entry survives our write.
 const other = JSON.parse(fs.readFileSync(cacheFile, "utf8"));

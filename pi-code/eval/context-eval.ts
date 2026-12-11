@@ -120,6 +120,24 @@ before = s.windows.length;
 await s.emit("input", { text: "next" });
 check("smaller swap model loaded before a prompt: window kept", s.windows.length === before && s.windows.at(-1) === 524288, s.windows);
 
+// 4-. A bigger swap model sits loaded between prompts while replies come from
+//     the default: the guess raises and the reply lowers, with no notices.
+{
+  catalog = [entry("Qwen5", true, 524288)];
+  await s.emit("message_end", reply("Qwen5"));
+  check("guess-raised window announced once a reply confirms it", s.notes.at(-1)?.includes("→ 524288"), s.notes);
+  const n0 = s.notes.length;
+  catalog = [entry("Qwen5", false), entry("Huge-Swap", true, 1048576)];
+  await s.emit("input", { text: "a" });
+  catalog = [entry("Qwen5", true, 524288)];
+  await s.emit("message_end", reply("Qwen5"));
+  catalog = [entry("Qwen5", false), entry("Huge-Swap", true, 1048576)];
+  await s.emit("input", { text: "b" });
+  catalog = [entry("Qwen5", true, 524288)];
+  await s.emit("message_end", reply("Qwen5"));
+  check("guess raised then reverted by the reply: no notices", s.notes.length === n0 && s.windows.at(-1) === 524288, s.notes.slice(n0));
+}
+
 // 4b. After a reply, only the served model counts: a swap model that is
 //     loaded doesn't set the window when the served one's size is unknown.
 catalog = [entry("Qwen5", true, 524288)];

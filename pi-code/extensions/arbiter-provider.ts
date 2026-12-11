@@ -14,8 +14,9 @@
 //     the arbiter rewrites `model`) is looked up in the catalog, which also
 //     catches the operator swapping the default mid-run;
 //   - at launch and before every prompt (ahead of pi's pre-run compaction
-//     check), the catalog's loaded model is taken as the default, so a new
-//     default set while pi was idle or closed is picked up before it's used;
+//     check), the loaded model is only a guess (the catalog doesn't mark the
+//     default), and a guess may only RAISE the window: a bigger new default
+//     is used before the prompt, a smaller one once a reply confirms it;
 //   - the last confirmed n_ctx per model is remembered across launches, so a
 //     session resumed while nothing is loaded doesn't compact at 32k.
 // A change re-registers the provider; pi rebinds the session's current model
@@ -161,6 +162,9 @@ export default async function registerArbiter(pi: any, secrets: Secrets) {
     plausible(cache.ctx[cache.last]),
   ) || FALLBACK_CTX;
   register(current);
+  // The window the user was last told about. Only a confirmed change (after a
+  // reply) is announced, so a guess that a reply then reverts stays quiet.
+  let shown = current;
 
   async function refresh(served: string, ctx: any) {
     const catalog = await models(key);
@@ -169,12 +173,15 @@ export default async function registerArbiter(pi: any, secrets: Secrets) {
     if (p.source === "served" && (cache.last !== served || cache.ctx[served] !== p.ctx)) {
       cache = remember(served, p.ctx);
     }
-    if (p.ctx === current) return;
     if (!served && p.ctx < current) return; // a guess never lowers the window
-    const was = current;
-    current = p.ctx;
-    register(current);
-    ctx?.ui?.notify?.(`Arbiter context window ${was} → ${current} tokens (${p.model || "default"})`, "info");
+    if (p.ctx !== current) {
+      current = p.ctx;
+      register(current);
+    }
+    if (served && current !== shown) {
+      ctx?.ui?.notify?.(`Arbiter context window ${shown} → ${current} tokens (${p.model || "default"})`, "info");
+      shown = current;
+    }
   }
 
   // After each reply: message_end runs before pi persists the message and

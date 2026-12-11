@@ -117,7 +117,9 @@ export default async function registerArbiter(pi: any, secrets: Secrets) {
       ],
     });
 
-  const forced = sane(process.env.PI_ARBITER_CTX);
+  // A pin is the user's own choice: any positive whole number is taken as is.
+  const pin = Number(process.env.PI_ARBITER_CTX);
+  const forced = Number.isInteger(pin) && pin > 0 ? pin : 0;
   if (forced) {
     register(forced);
     return;
@@ -128,7 +130,7 @@ export default async function registerArbiter(pi: any, secrets: Secrets) {
   register(current);
 
   async function refresh(served: string, ctx: any) {
-    const catalog = await models(key, 2000);
+    const catalog = await models(key);
     const p = pickContext(catalog, served || cache.last, cache);
     if (!p) return;
     if (p.source === "served" && served && (cache.last !== served || cache.ctx[served] !== p.ctx)) {

@@ -19,9 +19,10 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { Secrets } from "./secrets.ts";
 import {
-  LIMITS, NAME_RE, TYPES, archiveNote, buildIndex, checkCandidate, claudeMemoryDir, loadNotes, memoryDir,
-  recall, recallKey, recallMessage, restoreNote, writeNote,
+  NAME_RE, TYPES, archiveNote, buildIndex, checkCandidate, claudeMemoryDir, loadNotes, memoryDir,
+  recall, recallKey, recallMessage, restoreNote, writeNote, type NoteFields,
 } from "./memory-core.ts";
+import { hasMarked, showReview } from "./review.ts";
 
 const ON = /^(1|true|yes|on)$/i;
 const OFF = /^(0|false|no|off)$/i;
@@ -56,6 +57,22 @@ function resolveToolPath(p: string, cwd: string): string {
   try { return fs.realpathSync(abs); } catch { /* new file */ }
   try { abs = path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)); } catch { /* new dir */ }
   return abs;
+}
+
+/** The review's detail lines for a note: every field that is signed, the
+ *  content below them. Each line goes through visible() in the view. */
+export function reviewHead(n: NoteFields, updating: boolean): string[] {
+  const bytes = Buffer.byteLength(n.body, "utf8");
+  const marked = hasMarked(n.body) || [n.name, n.description, ...n.keywords, n.type].some((t) => hasMarked(t, true));
+  return [
+    `${updating ? "Update" : "Save"} project memory note "${n.name}"?`,
+    "This session has read web content, so pi asks before remembering. The note steers future sessions in this project.",
+    `Description: ${n.description}`,
+    `Keywords: ${n.keywords.join(", ") || "(none)"}`,
+    `Type: ${n.type}   Source: ${n.source}`,
+    `Content: ${bytes.toLocaleString("en-US")} bytes, ${n.body.split("\n").length} lines, all of it below.` +
+      (marked ? " ⟨U+…⟩ marks a control or invisible character." : ""),
+  ];
 }
 
 export default function registerMemory(pi: any, secrets: Secrets) {
@@ -191,6 +208,9 @@ export default function registerMemory(pi: any, secrets: Secrets) {
       "Save a note to this project's long-term memory, for future sessions. One fact or decision per note. " +
       "Reusing an existing note's name updates it (the old version is archived).",
     promptSnippet: "Save a non-obvious fact or decision to project memory for future sessions",
+    // One at a time with the message's other tool calls: pi stacks dialogs,
+    // and a second one opening over this one could take the Enter meant for it.
+    executionMode: "sequential",
     promptGuidelines: [
       "Use remember for what a future session could not work out from the code or git history: the user's " +
         "preferences and corrections, decisions and the reason for them, gotchas that cost time, where things " +
@@ -204,7 +224,7 @@ export default function registerMemory(pi: any, secrets: Secrets) {
       description: Type.String({ description: "One line: what this note is about (used for recall)" }),
       keywords: Type.Optional(Type.Array(Type.String(), { description: "Up to 8 short lowercase search terms, including synonyms" })),
       type: Type.String({ description: `One of: ${TYPES.join(", ")}` }),
-      content: Type.String({ description: `The note itself, under ${LIMITS.bodyChars} characters. Include the why.` }),
+      content: Type.String({ description: "The note itself. Include the why." }),
       distinct: Type.Optional(Type.Boolean({ description: "Set true only after a near-duplicate warning, when this really is a different fact from the similar note" })),
     }),
     async execute(_id: string, params: any, _signal: AbortSignal, _onUpdate: any, ctx: any) {
@@ -222,22 +242,29 @@ export default function registerMemory(pi: any, secrets: Secrets) {
       const err = checkCandidate(cand, current, { allowSimilar: params.distinct === true });
       if (err) return fail(err);
 
+      const updating = current.some((n) => n.name === cand.name);
+      // Exactly what is signed and written: the review shows this object.
+      const note: NoteFields = Object.freeze({
+        name: cand.name, description: cand.description, keywords: Object.freeze([...cand.keywords]) as string[], type: cand.type,
+        source: webTainted ? "agent+web" : "agent", updated: new Date().toISOString(), body: cand.content.trim(),
+      });
+
       if (webTainted && state.confirm) {
-        const ok = ctx?.hasUI
-          ? await ctx.ui.confirm(
-              "Save to project memory?",
-              "This session has read web content, so pi asks before remembering.\n\n" +
-                `${cand.name}: ${cand.description}\nkeywords: ${cand.keywords.join(", ") || "(none)"}\n\n${cand.content.slice(0, 1200)}`,
-            )
-          : false;
+        // The whole note, in the full-screen review routines use: scrolling,
+        // invisible characters marked, approved only by typing "approve"
+        // after its end was on screen. Without pi's terminal UI it can't be
+        // shown, so it can't be approved.
+        if (!ctx?.hasUI) return fail("the user did not approve saving memory in a session that has read web content.");
+        if (ctx.mode !== undefined && ctx.mode !== "tui")
+          return fail("this session has read web content, and a note is approved in pi's terminal UI, which can show it whole; this session has none. (/memories confirm off turns the asking off.)");
+        const ok = await showReview(ctx, reviewHead(note, updating), note.body, `Approve saving memory note "${note.name}"?`, {
+          labels: { text: "note content, exactly as it will be saved", end: "end of the note" },
+          dockLine: "Save the memory note shown above? (Esc declines)",
+        });
         if (!ok) return fail("the user did not approve saving memory in a session that has read web content.");
       }
 
-      const updating = current.some((n) => n.name === cand.name);
-      writeNote(dir, {
-        name: cand.name, description: cand.description, keywords: cand.keywords, type: cand.type,
-        source: webTainted ? "agent+web" : "agent", updated: new Date().toISOString(), body: cand.content,
-      }, key);
+      writeNote(dir, note, key);
       try { ctx?.ui?.notify?.(`🧠 ${updating ? "updated" : "saved"} memory: ${cand.name} — ${cand.description}`, "info"); } catch { /* headless */ }
       return {
         content: [{ type: "text", text: `${updating ? "Updated" : "Saved"} "${cand.name}". It is recallable now and joins the index next session.` }],
@@ -251,6 +278,9 @@ export default function registerMemory(pi: any, secrets: Secrets) {
     label: "Forget",
     description: "Remove a note from project memory (it is archived, and the user can restore it).",
     promptSnippet: "Remove an outdated or wrong note from project memory",
+    // One at a time with the message's other tool calls: pi stacks dialogs,
+    // and a second one opening over this one could take the Enter meant for it.
+    executionMode: "sequential",
     parameters: Type.Object({ name: Type.String({ description: "The note's name" }) }),
     async execute(_id: string, params: any, _signal: AbortSignal, _onUpdate: any, ctx: any) {
       const why = unavailable();

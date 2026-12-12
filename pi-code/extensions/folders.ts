@@ -128,6 +128,9 @@ export default function registerFolders(pi: any, secrets: Secrets) {
       "with the folder writable (remembered for this project), and you continue. Use it when the task needs to write there; " +
       "reading works everywhere already.",
     promptSnippet: "Ask the owner for write access to a folder outside the project",
+    // One at a time with the message's other tool calls: pi stacks dialogs,
+    // and a second one opening over this one could take the Enter meant for it.
+    executionMode: "sequential",
     parameters: Type.Object({
       path: Type.String({ description: "The folder (absolute, or relative to the project)" }),
       reason: Type.String({ description: "One sentence: what you need to write there and why" }),

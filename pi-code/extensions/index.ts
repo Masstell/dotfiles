@@ -14,7 +14,7 @@
 //   schedule          cron_create / schedule_wakeup: prompts on a schedule in this session
 //   routines          routine_create: scheduled unattended runs that survive restarts; notify
 //   todo              todo_write: a visible task checklist for multi-step work; /todos
-//   undo              snapshot the project before each prompt; /undo puts files back
+//   undo              checkpoints of the files pi edits; /undo puts them back
 //   folders           request_folder_access, /add-dir, /dirs: more writable folders from the chat
 
 import registerArbiter from "./arbiter-provider.ts";

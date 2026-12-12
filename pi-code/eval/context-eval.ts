@@ -63,12 +63,13 @@ let fetches = 0;
   return { ok: true, json: async () => ({ data: catalog }) };
 };
 
+let lastMaxTokens = 0;
 function stubPi() {
   const handlers: Record<string, Function[]> = {};
   const windows: number[] = [];
   const notes: string[] = [];
   const pi = {
-    registerProvider: (_name: string, cfg: any) => windows.push(cfg.models[0].contextWindow),
+    registerProvider: (_name: string, cfg: any) => { windows.push(cfg.models[0].contextWindow); lastMaxTokens = cfg.models[0].maxTokens; },
     on: (ev: string, fn: Function) => ((handlers[ev] ||= []).push(fn)),
   };
   const ctx = { model: { provider: "arbiter", id: "default" }, ui: { notify: (m: string) => notes.push(m) } };
@@ -90,6 +91,11 @@ catalog = [entry(QWEN, false)];
 let s = stubPi();
 await registerArbiter(s.pi, secrets);
 check("busy GPU, no cache: starts on the 32768 fallback", s.windows.at(-1) === 32768, s.windows);
+check("max output is Claude Code's default, 32000", lastMaxTokens === 32000, lastMaxTokens);
+process.env.PI_MAX_OUTPUT_TOKENS = "64000";
+await registerArbiter(stubPi().pi, secrets);
+check("PI_MAX_OUTPUT_TOKENS overrides max output", lastMaxTokens === 64000, lastMaxTokens);
+delete process.env.PI_MAX_OUTPUT_TOKENS;
 catalog = [entry(QWEN, true, 131072)];
 await s.emit("message_end", reply(QWEN));
 check("after first reply: re-registered at the served model's n_ctx", s.windows.at(-1) === 131072, s.windows);

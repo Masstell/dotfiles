@@ -27,7 +27,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { ARBITER_URL, models } from "./arbiter.ts";
+import { ARBITER_URL, maxOutputTokens, models } from "./arbiter.ts";
 import type { Secrets } from "./secrets.ts";
 
 const FALLBACK_CTX = 32768;
@@ -140,7 +140,10 @@ export default async function registerArbiter(pi: any, secrets: Secrets) {
           input: ["text"],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           contextWindow: ctx,
-          maxTokens: Math.max(4096, Math.min(16384, Math.floor(ctx / 4))),
+          // Claude Code's default max output for a model it doesn't know
+          // (32,000; CLAUDE_CODE_MAX_OUTPUT_TOKENS overrides it there,
+          // PI_MAX_OUTPUT_TOKENS here). pi also clamps to the room left.
+          maxTokens: maxOutputTokens(),
         },
       ],
     });

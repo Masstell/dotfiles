@@ -1,0 +1,26 @@
+{
+  "tests": { "enabled": false },
+  "readGuard": { "enabled": false },
+  "guard": { "enabled": false },
+  "format": { "enabled": false },
+  "autofix": { "enabled": false },
+  "lsp": {
+    "enabled": false,
+    "serverOverrides": {
+      "rust": { "initializationOptions": { "cargo": { "buildScripts": { "enable": false } }, "procMacro": { "enable": false } } }
+    }
+  },
+  "knip": { "enabled": false },
+  "madge": { "enabled": false },
+  "govulncheck": { "enabled": false },
+  "fallow": { "enabled": false },
+  "spotbugs": { "enabled": false },
+  "dispatch": {
+    "disabledRunners": [
+      "lsp", "rust-clippy", "eslint", "oxlint", "stylelint", "markdownlint", "pyright", "mypy", "rubocop",
+      "phpstan", "prisma-validate", "psscriptanalyzer", "sqlfluff", "vale", "tflint", "terragrunt", "go-vet",
+      "golangci-lint", "dotnet-build", "javac", "dart-analyze", "elixir-check", "credo", "gleam-check",
+      "zig-check", "spotbugs"
+    ]
+  }
+}

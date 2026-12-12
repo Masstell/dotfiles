@@ -269,7 +269,7 @@ await guard("remember review", async () => {
     on: (ev: string, fn: any) => { if (!handlers.has(ev)) handlers.set(ev, []); handlers.get(ev)!.push(fn); },
     appendEntry: () => {}, sendMessage: () => {},
   }, { memoryKey: KEY } as any);
-  for (const h of handlers.get("tool_call") || []) await h({ toolName: "web_fetch", input: { url: "https://example.com" } });
+  for (const h of handlers.get("tool_call") || []) await h({ toolName: "fetch_content", input: { url: "https://example.com" } });
   const ROWS = 40, WIDTH = 100;
   const seen = { opened: 0, frames: [] as string[][], approvedOn: undefined as string[] | undefined, confirmed: 0, confirmText: "" };
   // pi's ctx.ui.custom in the terminal UI: the overlay the view opens, painted

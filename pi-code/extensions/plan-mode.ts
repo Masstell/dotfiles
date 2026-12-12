@@ -4,18 +4,58 @@
 // the sandbox still decide what is safe. The allowlist keeps the model from
 // "just quickly fixing" things while you are still deciding.
 //
-// /plan (or `pi --plan`) toggles it. While it is on:
-//   - edit and write are switched off (and blocked if called anyway);
+// /plan (or `pi --plan`) toggles it. While it is on, only tools on the
+// read-only list run (PLAN_TOOLS: a tool from any package that isn't on it,
+// or that a later release adds, is blocked, not trusted):
+//   - read, grep, find, ls, the web tools, the task list, questions, the
+//     advisor, pi-lens's read-only tools (lsp_navigation only for lookups,
+//     never rename or code actions; no ast_grep_replace);
 //   - bash runs only commands that read (the allowlist below), still
 //     classified as usual;
-//   - subagents run in explore mode only;
-//   - the model is told to investigate, ask with ask_user when a choice is
-//     yours, and end with a numbered plan.
+//   - subagent runs (its children are held to these same rules: child-guard.ts
+//     applies this gate in every child session), but nothing the launch itself
+//     writes: no output files, worktrees, session dirs, gate or acceptance
+//     commands, and only actions that look or stop (subagents.ts also refuses
+//     an agent's default output file);
+//   - the model is told to investigate, ask with ask_user_question when a
+//     choice is yours, and end with a numbered plan.
 // When a turn ends with a numbered plan, pi asks: execute it, keep planning,
 // or leave plan mode. Adapted from pi's examples/extensions/plan-mode.
 
 export const PLAN_STASH = Symbol.for("homelab.pi.planMode");
-const WRITE_TOOLS = new Set(["edit", "write"]);
+
+/** Tools that only look, from pi and every package we load. Everything else
+ *  is blocked in plan mode. bash, lsp_navigation and the subagent tools have
+ *  their own checks below. */
+export const PLAN_TOOLS = new Set([
+  // pi
+  "read", "grep", "find", "ls", "tool_search",
+  // ours: web, advisor, schedule/routine listings
+  "web_search", "ask_advisor", "cron_list", "routine_list",
+  // pi-web-access (fetches are still judged by the classifier)
+  "fetch_content", "get_search_content",
+  // rpiv-todo (planning is the point), rpiv-ask-user-question
+  "todo", "ask_user_question",
+  // pi-subagents: waiting on, and talking to, children; a child's reply
+  "bg_wait", "subagent_supervisor", "contact_supervisor", "structured_output", "watchdog_diff",
+  // pi-lens: diagnostics, search, outlines, reports (not ast_grep_replace,
+  // lens_diagnostic_mark, which writes suppression comments, or rebuild/project_scan)
+  "pi_lens_activate_tools", "lens_diagnostics", "ast_grep_search", "ast_grep_outline", "symbol_search",
+  "module_report", "project_report", "read_symbol", "read_enclosing", "effective_config",
+]);
+/** lsp_navigation operations that only look (rename, rename_file, codeAction
+ *  and executeCommand can change files). */
+const LSP_READ_OPS = new Set([
+  "definition", "typeDefinition", "declaration", "references", "hover", "signatureHelp", "documentSymbol",
+  "findSymbol", "workspaceSymbol", "implementation", "prepareCallHierarchy", "incomingCalls", "outgoingCalls",
+  "workspaceDiagnostics", "capabilities",
+]);
+/** subagent actions that look or stop; launching is checked field by field. */
+const SUBAGENT_READ_ACTIONS = new Set([
+  "list", "get", "models", "children.list", "guide", "status", "doctor", "command.status", "lane.status",
+  "mission.list", "mission.show", "schedule.list", "schedule.show", "schedule.history", "refine.show",
+  "inspector.status", "project.status", "watchdog.status", "interrupt", "stop", "dismiss", "steer", "resume",
+]);
 
 // Each piece of a command line (split on | ; && || outside quotes) must start
 // with one of these, and nothing may write a file.
@@ -74,10 +114,64 @@ export function isReadOnlyCommand(command: string): boolean {
 
 const CONTEXT = `[PLAN MODE]
 You are in plan mode: investigate and plan, change nothing.
-- edit and write are off; bash runs only read-only commands.
+- Only read-only tools run (no edit, write or ast_grep_replace); bash runs only read-only commands; subagents run without output files (pass output: false).
 - Read the relevant code, check your assumptions, and look up anything you are unsure about.
-- When a decision is the user's to make, ask with ask_user instead of guessing.
+- When a decision is the user's to make, ask with ask_user_question instead of guessing.
 - End with a numbered plan under a "Plan:" heading: concrete steps, files to touch, how to verify. Note risks and open questions.`;
+
+/** The plan-mode gate for one tool call: a block result, or undefined. Shared
+ *  with subagent children (child-guard.ts), which run in this process and so
+ *  see the same plan-mode state. */
+export function planGate(event: any): { block: true; reason: string } | undefined {
+  if (!(globalThis as any)[PLAN_STASH]?.on) return undefined;
+  const tool = String(event?.toolName || "");
+  const input = event?.input || {};
+  if (tool === "bash") {
+    if (isReadOnlyCommand(String(input.command || ""))) return undefined;
+    return { block: true, reason: "Plan mode: bash runs only read-only commands (no redirects, no file changes, no command substitution). Note the step in the plan instead." };
+  }
+  if (tool === "lsp_navigation") {
+    if (LSP_READ_OPS.has(String(input.operation || ""))) return undefined;
+    return { block: true, reason: `Plan mode: lsp_navigation ${String(input.operation || "")} can change files; only lookups run. Note the change in the plan.` };
+  }
+  if (tool === "subagent" || tool === "subagent_launch") return planSubagent(tool, input);
+  if (PLAN_TOOLS.has(tool)) return undefined;
+  return { block: true, reason: `Plan mode: ${tool || "this tool"} isn't on the read-only list (no file changes). Finish the plan; the user leaves plan mode with /plan.` };
+}
+
+/** A subagent launch in plan mode: its children are held to plan mode by
+ *  child-guard.ts, so only what the launch itself would write is refused. */
+function planSubagent(tool: string, input: any): { block: true; reason: string } | undefined {
+  const no = (what: string) => ({ block: true as const, reason: `Plan mode: subagents run without ${what}. Leave it out (output: false for output files) or note it in the plan.` });
+  if (tool === "subagent_launch") {
+    if (input.output !== undefined) return no("output files");
+    if (input.worktree === true) return no("worktrees");
+    if (Array.isArray(input.commands) && input.commands.length) return no("host commands");
+    return undefined;
+  }
+  const options = input.options && typeof input.options === "object" ? input.options : {};
+  const action = typeof input.action === "string" ? input.action : typeof options.action === "string" ? options.action : "";
+  if (action && !SUBAGENT_READ_ACTIONS.has(action)) return no(`the ${action} action`);
+  const items: any[] = [input, options];
+  for (const src of [input, options]) {
+    for (const t of Array.isArray(src.tasks) ? src.tasks : []) items.push(t);
+    for (const st of Array.isArray(src.chain) ? src.chain : []) {
+      items.push(st);
+      for (const p of Array.isArray(st?.parallel) ? st.parallel : []) items.push(p);
+    }
+  }
+  for (const it of items) {
+    if (!it || typeof it !== "object") continue;
+    if (it.output !== undefined && it.output !== false && it.output !== "false") return no("output files");
+    if (it.worktree === true || it.isolation === "worktree") return no("worktrees");
+    if (it.sessionDir !== undefined) return no("a session dir");
+    if (it.gate !== undefined && it.gate !== false) return no("gate commands");
+    if (it.acceptance !== undefined && it.acceptance !== false) return no("acceptance checks");
+  }
+  return undefined;
+}
+
+const planVisible = (t: string) => PLAN_TOOLS.has(t) || t === "bash" || t === "lsp_navigation" || t === "subagent";
 
 export default function registerPlanMode(pi: any) {
   const g = globalThis as any;
@@ -92,18 +186,22 @@ export default function registerPlanMode(pi: any) {
   // State lives on globalThis, so it survives /reload, /new and /resume in
   // this process; apply() only acts on a real change.
   const apply = (on: boolean, ctx: any, persist = true) => {
+    // The model is shown only the tools plan mode lets run (the gate is what
+    // enforces it). On the way out the tools from before come back (kept in
+    // the session entry, so a resumed plan session has them too; an older
+    // entry without them gets edit and write back, as before).
     if (on) {
-      if (!state.on) state.toolsBefore = pi.getActiveTools();
-      pi.setActiveTools(pi.getActiveTools().filter((t: string) => !WRITE_TOOLS.has(t)));
+      if (!state.on) state.toolsBefore ??= pi.getActiveTools();
+      pi.setActiveTools(pi.getActiveTools().filter(planVisible));
     } else if (state.on) {
       const all = new Set((pi.getAllTools?.() ?? []).map((t: any) => t?.name));
-      const before: string[] = state.toolsBefore ?? [...pi.getActiveTools(), ...[...WRITE_TOOLS].filter((t) => all.has(t))];
+      const before: string[] = state.toolsBefore ?? [...pi.getActiveTools(), ...["edit", "write"].filter((t) => all.has(t))];
       pi.setActiveTools([...new Set([...before, ...pi.getActiveTools()])]);
       state.toolsBefore = undefined;
     }
     const changed = state.on !== on;
     state.on = on;
-    if (persist && changed) pi.appendEntry("plan-mode", { on });
+    if (persist && changed) pi.appendEntry("plan-mode", on ? { on, toolsBefore: state.toolsBefore } : { on });
     show(ctx);
   };
 
@@ -111,36 +209,28 @@ export default function registerPlanMode(pi: any) {
     description: "Toggle plan mode: investigate and plan, change nothing",
     handler: async (_args: string, ctx: any) => {
       apply(!state.on, ctx);
-      ctx.ui.notify(state.on ? "Plan mode on: edit/write off, read-only bash. /plan again to leave." : "Plan mode off: full tools back.", "info");
+      ctx.ui.notify(state.on ? "Plan mode on: read-only tools and bash only. /plan again to leave." : "Plan mode off: full tools back.", "info");
     },
   });
 
   pi.on("session_start", async (event: any, ctx: any) => {
     let on = false;
+    let before: string[] | undefined;
     try {
       for (const e of ctx?.sessionManager?.getBranch?.() ?? []) {
-        if (e?.type === "custom" && e?.customType === "plan-mode") on = !!e?.data?.on;
+        if (e?.type !== "custom" || e?.customType !== "plan-mode") continue;
+        on = !!e?.data?.on;
+        before = on && Array.isArray(e?.data?.toolsBefore) ? e.data.toolsBefore.filter((t: any) => typeof t === "string") : undefined;
       }
     } catch { /* no history */ }
+    if (on && !state.on && before) state.toolsBefore = before;
     // --plan sets the start; after that, /plan decides (a later /reload or
     // /new must not switch it back on).
-    if (event?.reason === "startup" && pi.getFlag?.("plan") && !process.env.PI_SUBAGENT) on = true;
+    if (event?.reason === "startup" && pi.getFlag?.("plan")) on = true;
     apply(on, ctx, false);
   });
 
-  // A subagent worker started while the main session is in plan mode.
-  const workerReadOnly = !!process.env.PI_SUBAGENT && process.env.PI_SUBAGENT_READONLY === "1";
-  delete process.env.PI_SUBAGENT_READONLY;
-
-  pi.on("tool_call", async (event: any) => {
-    if (!state.on && !workerReadOnly) return undefined;
-    const tool = String(event?.toolName || "");
-    if (WRITE_TOOLS.has(tool)) return { block: true, reason: "Plan mode: no file changes. Finish the plan; the user leaves plan mode with /plan." };
-    if (tool === "bash" && !isReadOnlyCommand(String(event?.input?.command || ""))) {
-      return { block: true, reason: "Plan mode: bash runs only read-only commands (no redirects, no file changes, no command substitution). Note the step in the plan instead." };
-    }
-    return undefined;
-  });
+  pi.on("tool_call", async (event: any) => planGate(event));
 
   pi.on("before_agent_start", async (event: any) => {
     if (!state.on || event?.messageType !== "user") return undefined;

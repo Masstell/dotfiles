@@ -9,7 +9,6 @@ import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { isReadOnlyCommand } from "../extensions/plan-mode.ts";
 import registerLint, { newProblems } from "../extensions/lint.ts";
-import registerTodo, { fromBranch, problems, render } from "../extensions/todo.ts";
 import registerUndo, { Store } from "../extensions/undo.ts";
 import http from "node:http";
 import registerFolders, { refusal, sandboxNote } from "../extensions/folders.ts";
@@ -200,37 +199,6 @@ function fakeExtPi() {
 }
 const textOf = (r: any) => r?.content?.map((c: any) => c.text).join("") || "";
 
-// ---- todo_write
-{
-  check("todo: a valid list passes", problems([{ content: "a", status: "pending" }, { content: "b", status: "in_progress" }]) === "");
-  check("todo: two in_progress refused", /only one/.test(problems([{ content: "a", status: "in_progress" }, { content: "b", status: "in_progress" }])));
-  check("todo: unknown status refused", /status/.test(problems([{ content: "a", status: "doing" }])));
-  check("todo: empty content refused", /no content/.test(problems([{ content: " ", status: "pending" }])));
-  check("todo: too many refused", /at most/.test(problems(Array.from({ length: 31 }, () => ({ content: "x", status: "pending" })))));
-  const f = fakeExtPi();
-  registerTodo(f.pi);
-  let widget: any = "unset";
-  const ctx = { hasUI: true, ui: { setWidget: (_k: string, v: any) => { widget = v; }, notify: () => {} }, sessionManager: { getBranch: () => [] } };
-  await f.emit("session_start", {}, ctx);
-  const tw = f.tools.get("todo_write");
-  const r1 = await tw.execute("1", { todos: [{ content: "Write the parser", status: "in_progress" }, { content: "Add  tests", status: "pending" }] }, undefined, undefined, ctx);
-  check("todo: list shown above the editor", Array.isArray(widget) && widget[0] === "Tasks 0/2" && widget[1] === "◐ Write the parser" && widget[2] === "☐ Add tests", widget);
-  check("todo: result says what's in progress", /0\/2 done.*Working on: Write the parser/.test(textOf(r1)), textOf(r1));
-  const bad = await tw.execute("2", { todos: [{ content: "x", status: "in_progress" }, { content: "y", status: "in_progress" }] }, undefined, undefined, ctx);
-  check("todo: a refused update keeps the old list", bad.isError === true && bad.details.todos.length === 2 && widget[0] === "Tasks 0/2");
-  const r3 = await tw.execute("3", { todos: [{ content: "Write the parser", status: "completed" }, { content: "Add tests", status: "completed" }] }, undefined, undefined, ctx);
-  check("todo: all done folds to one line", /All 2 tasks completed/.test(textOf(r3)) && widget.length === 1 && /2\/2 done/.test(widget[0]), widget);
-  // The list follows the branch: rebuilt from the last good result on it.
-  const branch = [
-    { type: "message", message: { role: "toolResult", toolName: "todo_write", details: r1.details } },
-    { type: "message", message: { role: "toolResult", toolName: "todo_write", isError: true, details: { todos: [] } } },
-  ];
-  check("todo: rebuilt from the branch, errors ignored", fromBranch(branch).length === 2 && fromBranch(branch)[0].status === "in_progress");
-  await f.emit("session_tree", {}, { ...ctx, sessionManager: { getBranch: () => branch } });
-  check("todo: /tree shows that branch's list", Array.isArray(widget) && widget[0] === "Tasks 0/2", widget);
-  check("todo: render marks", render([{ content: "a", status: "completed" }])[1] === "☑ a");
-}
-
 // ---- undo
 {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "undo-eval-"));
@@ -346,7 +314,7 @@ const textOf = (r: any) => r?.content?.map((c: any) => c.text).join("") || "";
   await f3.cmds.get("undo").handler("", { ...ctx, ui: { ...ctx.ui, select: async (_t: string, o: string[]) => o[0] } });
   check("undo: a planted entry can't delete outside the project", fs.existsSync(path.join(root, "outside.txt")));
   // Not for workers, routine runs or read-only sessions.
-  for (const [k, v] of [["PI_SUBAGENT", "1"], ["PI_ROUTINE", "x"]]) {
+  for (const [k, v] of [["PI_SUBAGENT_CHILD", "1"], ["PI_ROUTINE", "x"]]) {
     process.env[k] = v;
     const g = fakeExtPi(); registerUndo(g.pi);
     check(`undo: off when ${k} is set`, !g.cmds.has("undo"));
@@ -865,10 +833,10 @@ fs.rmSync(sessRoot, { recursive: true, force: true });
   await g.emit("session_start", { reason: "startup" }, { hasUI: true, ui: { notify: () => {} } });
   check("folders: after restart the model continues by itself", g.messages.length === 1 && g.messages[0].opts?.triggerTurn === true && /Continue the task/.test(g.messages[0].content));
   // Not offered to workers or headless sessions.
-  process.env.PI_SUBAGENT = "1";
+  process.env.PI_SUBAGENT_CHILD = "1";
   const w = fakeExtPi(); registerFolders(w.pi, { grantKey: key } as any);
   check("folders: a worker can't request folders", (await w.tools.get("request_folder_access").execute("1", { path: proj, reason: "x" }, undefined, undefined, ctx)).isError === true);
-  delete process.env.PI_SUBAGENT;
+  delete process.env.PI_SUBAGENT_CHILD;
   process.env.HOME = realHome;
   for (const k of ["PI_GRANT_REQUEST", "PI_GRANT_NONCE", "PI_PROJECT_DIR", "PI_CODE_DIR", "PI_EXTRA_RW", "PI_GRANT_RESUMED"]) delete process.env[k];
   fs.rmSync(root, { recursive: true, force: true });

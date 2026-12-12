@@ -1,0 +1,16 @@
+{
+  "webSearch": { "enabled": false, "allowedProviders": ["brave"] },
+  "tools": {
+    "webSearch": { "enabled": false },
+    "sourceCheck": { "enabled": false },
+    "fetchContent": { "enabled": true },
+    "getSearchContent": { "enabled": true }
+  },
+  "toolActivation": "eager",
+  "workflow": "none",
+  "fetchRouting": { "providers": ["http"], "allowRemoteHostedProviders": false },
+  "pdf": { "provider": "unpdf" },
+  "allowBrowserCookies": false,
+  "autoOpenBrowser": false,
+  "ssrf": { "allowRanges": ["192.168.0.0/16"] }
+}

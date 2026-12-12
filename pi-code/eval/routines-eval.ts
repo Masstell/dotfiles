@@ -369,10 +369,10 @@ const noUiCtx = { hasUI: false, isIdle: () => true, hasPendingMessages: () => fa
   check("routine_run queues a run request", !run.isError && fs.existsSync(path.join(core.routinesDir(), "vpn-check.run")));
   fs.unlinkSync(path.join(core.routinesDir(), "vpn-check.run"));
   check("routine_list shows it", /vpn-check/.test(textOf(await f.tools.get("routine_list").execute("1", {}))));
-  process.env.PI_SUBAGENT = "1";
+  process.env.PI_SUBAGENT_CHILD = "1";
   const sub = await f.tools.get("routine_delete").execute("1", { name: "vpn-check" }, undefined, undefined, uiCtx());
   check("subagent: cannot delete", sub.isError === true && core.loadRoutines(KEY).routines.length === 1);
-  delete process.env.PI_SUBAGENT;
+  delete process.env.PI_SUBAGENT_CHILD;
   process.env.PI_ROUTINE = "vpn-check";
   const f2 = fakePi();
   registerRoutines(f2.pi, secrets);

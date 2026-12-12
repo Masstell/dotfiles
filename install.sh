@@ -137,6 +137,12 @@ if [ -n "$PI_VERSION" ]; then
         # defaultProjectTrust never: a project's own .pi/extensions would run
         # inside pi's process (where the keys are); the agent can write those
         # files, so project-local pi resources are never loaded.
+        # enableAnalytics false: pi 1.6+ asks about usage analytics on first
+        # run; this answers no up front (pi sends no analytics either way:
+        # install telemetry was removed in 1.7). radiusIntroShown: pi 1.9 played
+        # a full-screen Radius sign-up animation once and recorded that here,
+        # where the sandbox discards it, so it played on every launch; 1.10
+        # switched it off, and this keeps it off if it comes back.
         if command -v jq >/dev/null; then
             PI_SETTINGS=~/.pi/agent/settings.json
             [ -s "$PI_SETTINGS" ] || echo '{}' > "$PI_SETTINGS"
@@ -145,7 +151,9 @@ if [ -n "$PI_VERSION" ]; then
                 | .defaultModel = (.defaultModel // "default")
                 | .httpIdleTimeoutMs = ([(.httpIdleTimeoutMs // 0), 900000] | max)
                 | .lastChangelogVersion = $v
-                | .defaultProjectTrust = "never"' \
+                | .defaultProjectTrust = "never"
+                | .enableAnalytics = false
+                | .radiusIntroShown = true' \
                 "$PI_SETTINGS" > "$tmp" && mv "$tmp" "$PI_SETTINGS" || rm -f "$tmp"
         fi
     fi

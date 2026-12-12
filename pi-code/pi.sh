@@ -27,8 +27,8 @@ set -euo pipefail
 #   PI_NOSANDBOX=1 pi        no sandbox (loud warning; classifier switches to
 #                            the stricter host policy)
 
-PI_BIN="${HOME}/.local/share/pi-agent/current/bin/pi"
-AGENT_DIR="${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}"
+# PI_AGENT_HOME: run a pi build other than the installed one (testing an upgrade).
+PI_BIN="${PI_AGENT_HOME:-${HOME}/.local/share/pi-agent/current}/bin/pi"
 
 # Resolve symlinks (~/.local/bin/pi -> this file) to find the extensions.
 _src="${BASH_SOURCE[0]}"
@@ -49,12 +49,21 @@ fi
 # --approve is applied before any extension can refuse, so it is dropped here
 # and --no-approve always added (the homelab extension also declines trust).
 _argv=()
+# --agent-dir (pi 1.7+, and in the resume command pi prints when
+# PI_CODING_AGENT_DIR is set) becomes PI_CODING_AGENT_DIR, so the sandbox
+# protects the agent dir pi actually uses.
+_next_agent_dir=0
 for a in "$@"; do
+    if [[ "$_next_agent_dir" == 1 ]]; then export PI_CODING_AGENT_DIR="$(realpath -m -- "$a")"; _next_agent_dir=0; continue; fi
     case "$a" in
         -a|--approve) echo "pi: ignoring $a — project-local pi resources are never loaded here." >&2 ;;
+        --agent-dir) _next_agent_dir=1 ;;
+        --agent-dir=*) export PI_CODING_AGENT_DIR="$(realpath -m -- "${a#--agent-dir=}")" ;;
         *) _argv+=("$a") ;;
     esac
 done
+unset _next_agent_dir
+AGENT_DIR="${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}"
 # pi recognizes subcommands only as the first argument, so those are left as
 # they are (they don't start an agent session).
 case "${_argv[0]:-}" in
@@ -153,7 +162,7 @@ mkdir -p "${AGENT_DIR}/extensions"
 
 if [[ "${PI_NOSANDBOX:-}" == 1 ]]; then
     echo "pi: ⚠️  PI_NOSANDBOX=1 — running WITHOUT the sandbox; the classifier is the only guard." >&2
-    PI_SECRETS_FD=3 PI_CODE_DIR="$PI_CODE_DIR" PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 \
+    PI_SECRETS_FD=3 PI_CODE_DIR="$PI_CODE_DIR" PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 PI_OFFLINE=1 \
         PI_MEMORY_READONLY=0 exec "$PI_BIN" "$@" 3<<<"$KEYS"
 fi
 
@@ -359,6 +368,19 @@ args+=(
     --bind "${AGENT_DIR}/sessions" "${AGENT_DIR}/sessions"
 )
 [[ -f "${AGENT_DIR}/auth.json" ]] && args+=(--ro-bind-data 4 "${AGENT_DIR}/auth.json")
+# MCP servers (pi's built-in MCP, and codemode scripts that call their tools)
+# come from the agent dir's mcp.json, never from the project (that needs
+# project trust, which is declined). A server runs as pi's child, outside the
+# bash classifier, and an entry's `auth` sends a provider's key to its URL, so
+# the agent must not be able to add one mid-session (/reload would connect
+# it): the file is read-only inside, and an absent one reads as no servers.
+# Servers you add yourself (PI_NOSANDBOX=1 pi mcp add ..., or editing the
+# file) load as usual; their tool calls go through the tool_call hooks.
+if [[ -f "${AGENT_DIR}/mcp.json" ]]; then
+    args+=(--ro-bind "${AGENT_DIR}/mcp.json" "${AGENT_DIR}/mcp.json")
+else
+    args+=(--ro-bind-data 5 "${AGENT_DIR}/mcp.json")
+fi
 
 # Git parts that run code later, outside the sandbox, when the human next uses
 # the repo: hooks, and config (core.hooksPath, core.fsmonitor, aliases). The
@@ -407,8 +429,14 @@ args+=(
     --setenv NODE_OPTIONS "--disable-sigusr1"
     --setenv PI_MEMORY_DIR "$MEMORY_DIR"
     --setenv PI_MEMORY_READONLY "$([[ "$RW_PROJECT" == 1 ]] && echo 0 || echo 1)"
+    # No version check; PI_TELEMETRY=0 is for builds before 1.7 (which removed
+    # telemetry). PI_EXPERIMENTAL stays unset: it is what shows the first-run
+    # analytics question.
     --setenv PI_SKIP_VERSION_CHECK 1
     --setenv PI_TELEMETRY 0
+    # No startup network calls to pi.dev (model catalog refresh): pi only uses
+    # the arbiter on the LAN, and an internet outage must not slow or break launch.
+    --setenv PI_OFFLINE 1
     --chdir "$PWD"
 )
 
@@ -416,7 +444,7 @@ args+=(
 _before="$(git_fingerprint)"
 rc=0
 [[ -n "${PI_GRANT_RESUMED:-}" ]] && args+=(--setenv PI_GRANT_RESUMED "$PI_GRANT_RESUMED")
-bwrap "${args[@]}" -- "$PI_BIN" "$@" 3<<<"$KEYS" 4<<<'{}' || rc=$?
+bwrap "${args[@]}" -- "$PI_BIN" "$@" 3<<<"$KEYS" 4<<<'{}' 5<<<'{"mcpServers":{}}' || rc=$?
 if [[ "$(git_fingerprint)" != "$_before" ]]; then
     echo "pi: ⚠️  ${_git} was changed or replaced during this session (config, hooks or the .git" >&2
     echo "    entry itself). Inspect .git/config and .git/hooks before running git outside pi." >&2

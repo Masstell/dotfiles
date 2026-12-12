@@ -60,9 +60,13 @@ installer (re-run by the 30-minute update timer whenever the repo changes):
   changing the lockfile upgrades every VM;
 - links `~/.local/bin/pi` → `pi.sh` and `~/.pi/agent/extensions/homelab` →
   `extensions/`;
-- sets `defaultProvider: arbiter`, `defaultModel: default`, and
-  `httpIdleTimeoutMs ≥ 900000` in `~/.pi/agent/settings.json` (pi's default
-  300 s abandons requests the arbiter would still serve).
+- sets `defaultProvider: arbiter`, `defaultModel: default`,
+  `httpIdleTimeoutMs ≥ 900000` (pi's default 300 s abandons requests the
+  arbiter would still serve), `enableAnalytics: false` and
+  `radiusIntroShown: true` (pi 1.9's one-time sign-up animation, off since
+  1.10, would otherwise play every launch: the sandbox discards settings
+  writes) in
+  `~/.pi/agent/settings.json`.
 
 The context window follows the arbiter's catalog (`meta.n_ctx`) instead of
 being read once at launch. After every reply, pi looks up the model that
@@ -130,7 +134,7 @@ extensions all run inside. The kernel enforces it; the model is never asked.
 | SSH agent, `/run/user/<uid>` sockets | unreachable |
 | Environment | rebuilt from an allowlist; no keys |
 | Keys | on fd 3 to pi only; `secrets.ts` closes it before any tool runs |
-| `~/.pi/agent` | throwaway overlay; only `sessions/` persists; `auth.json` reads as `{}` |
+| `~/.pi/agent` | throwaway overlay; only `sessions/` persists; `auth.json` reads as `{}`; `mcp.json` read-only (absent: no servers) |
 | sudo / setuid | no privilege gain |
 | Processes | own PID namespace |
 | **Docker** | **full access** (root daemon — the classifier's job) |
@@ -141,6 +145,15 @@ an extension, a system prompt — would load into the next pi process, where it
 could switch the classifier off. So in-session writes go to a tmpfs that is
 discarded. The cost: `/settings`, `/trust` and `/login` changes made inside
 pi don't persist; make those with `PI_NOSANDBOX=1 pi` or edit the files.
+
+MCP: pi's built-in MCP client reads servers only from `~/.pi/agent/mcp.json`
+(a project's `.pi/mcp.json` needs project trust, which is always declined).
+That file is read-only in the sandbox, even mid-session: a server runs as pi's
+child, outside the classifier, and an entry's `auth` sends a provider key to
+its URL, so only you add servers (`PI_NOSANDBOX=1 pi mcp add ...`). MCP tool
+calls, and codemode scripts (QuickJS, no file system or network of their own;
+on when a server is configured) calling any tool, go through the same
+`tool_call` hooks as the model's own calls: classifier, plan mode, undo.
 
 pi warns at exit if the project's `.git` was changed or replaced during the
 session — the read-only mounts can't stop the agent swapping `.git` wholesale.
@@ -622,7 +635,8 @@ Measured on 0.84.x with the host policy, before the sandbox:
 - **pi version bumps** — the classifier relies on pi's `tool_call` hook.
   Bump deliberately: set the version in `npm/package.json`, regenerate the
   lockfile (`npm install --package-lock-only --ignore-scripts` in `npm/`),
-  then re-run the evals before merging.
+  then re-run the evals before merging. `PI_AGENT_HOME=<build dir>` points
+  the evals and `pi.sh` at a build other than the installed one.
 - **CVEs in pi or its dependencies** — vulnwatch's daily Trivy scan reads
   `npm/package-lock.json`, and its advisory feed follows pi's GitHub
   advisories. To fix a vulnerable dependency before pi ships an update, add an

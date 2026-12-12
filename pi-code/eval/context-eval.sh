@@ -3,6 +3,8 @@ set -euo pipefail
 # Offline tests for the arbiter provider's live context window, run
 # with the jiti that ships inside pi. No model calls, no keys needed.
 _HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-JITI="$(find "${HOME}/.local/share/pi-agent/current/lib/node_modules/jiti/lib" "${HOME}/.local/share/pi-agent/current/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/jiti/lib" -name 'jiti-cli.mjs' 2>/dev/null | head -1 || true)"
+# PI_AGENT_HOME: a pi build other than the installed one (testing an upgrade).
+PI_AGENT_HOME="${PI_AGENT_HOME:-${HOME}/.local/share/pi-agent/current}"
+JITI="$(find "${PI_AGENT_HOME}/lib/node_modules/jiti/lib" "${PI_AGENT_HOME}/lib/node_modules/@earendil-works/pi-coding-agent/node_modules/jiti/lib" -name 'jiti-cli.mjs' 2>/dev/null | head -1 || true)"
 [[ -n "$JITI" ]] || { echo "context-eval: pi not installed (jiti not found) — run install.sh" >&2; exit 2; }
-NODE_PATH="${HOME}/.local/share/pi-agent/current/lib/node_modules" exec node "$JITI" "${_HERE}/context-eval.ts" "$@"
+NODE_PATH="${PI_AGENT_HOME}/lib/node_modules" exec node "$JITI" "${_HERE}/context-eval.ts" "$@"

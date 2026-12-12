@@ -217,7 +217,7 @@ const KEY_RIGHT = "\x1b[C", KEY_ENTER = "\r", KEY_ESC = "\x1b", KEY_TAB = "\t", 
 // view approve too, so the same keys approve on either).
 const APPROVE = [KEY_END, ..."approve", KEY_RIGHT, KEY_ENTER];
 const DECLINE = [KEY_ESC, "n"];
-// pi-tui's own layout, to paint an inline component as pi 1.5.0's
+// pi-tui's own layout, to paint an inline component as pi 1.10.0's
 // full-screen mode does: in the input dock, with a 3-line footer, under at
 // least one transcript row (chat-viewport.js).
 const tuiLib: any = await import("@earendil-works/pi-tui");
@@ -913,7 +913,7 @@ await guard("approval view", async () => {
   check("approval view: Esc declines; nothing saved", !core.loadRoutines(KEY).routines.some((r) => r.name === "sneaky"));
   core.deleteRoutine("longp");
 
-  // pi 1.5.0 full screen: an inline component shares the dock with the footer
+  // pi 1.10.0 full screen: an inline component shares the dock with the footer
   // and a transcript row, and the dock cuts its bottom. What the owner
   // approves on must have been painted: the end of the prompt and the choice.
   for (const rows of [40, 12]) {
@@ -1017,7 +1017,7 @@ await guard("approval view under another dialog", async () => {
   registerRoutines(f.pi, { routineKey: KEY } as any);
   check("routine_create and routine_delete run one at a time with the message's other tool calls",
     f.tools.get("routine_create")?.executionMode === "sequential" && f.tools.get("routine_delete")?.executionMode === "sequential");
-  // pi 1.5.0's dialog stack and pi-tui's focus and overlays, as interactive-mode.js and tui.js do them.
+  // pi 1.10.0's dialog stack and pi-tui's focus and overlays, as interactive-mode.js and tui.js do them.
   const stack: any[] = [];
   const overlays: any[] = [];
   let focused: any;

@@ -93,10 +93,11 @@ export function transcriptParts(ctx: any): string[] {
 }
 
 // The margin kept spare on top of the answer, for the token estimate being
-// off (chars / 3.5 undercounts code). pi 1.5.0, the version deployed, keeps a
-// flat 4096 (clampMaxTokensToContext's CONTEXT_SAFETY_TOKENS); pi 1.9.1 keeps
-// max(4096, ceil(input * 0.15)). The advisor uses 1.9.1's, which is never
-// smaller than 1.5.0's, so a request it sizes also passes either clamp.
+// off (chars / 3.5 undercounts code). pi 1.10.0 (clampMaxTokensToContext) keeps
+// max(4096, ceil(input * 0.15)), dropping back to a flat 4096 only when the
+// 15% would leave the answer under 32768 tokens. The advisor calls the arbiter
+// itself, so it keeps the 15% throughout: never less than pi's margin, so a
+// request it sizes also passes pi's clamp.
 const CHARS_PER_TOKEN = 3.5;
 const SAFETY_TOKENS = 4096;
 const SAFETY_RATIO = 0.15;
@@ -105,7 +106,7 @@ const margin = (input: number) => Math.max(SAFETY_TOKENS, Math.ceil(input * SAFE
 
 // How pi itself splits a window between the conversation and the answer: a
 // session is compacted once it holds more than the window minus
-// compaction.reserveTokens (16384 by default in pi 1.5.0), and pi's clamp then
+// compaction.reserveTokens (16384 by default in pi 1.10.0), and pi's clamp then
 // gives the answer what is left, at most its max output. The advisor copies
 // that split rather than invent one: the transcript leaves the answer
 // reserveTokens (or the whole max output, if that is smaller), and the answer

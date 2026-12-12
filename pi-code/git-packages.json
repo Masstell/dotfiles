@@ -1,0 +1,30 @@
+{
+  "$comment": "Skill sets and plugins pi loads from git, pinned to a tag AND its commit. install.sh fetches each into ~/.local/share/pi-git/<name>@<tag>-<commit12> (outside the sandbox, read-only), refuses a tag that doesn't point at the commit, and lists them in ~/.pi/agent/settings.json as local paths. Renovate proposes bumps (renovate.json); keep repo, tag and commit adjacent and in that order. load: pi = the repo is a pi package; claude-plugin-skills = the skills its .claude-plugin/plugin.json lists, minus exclude; claude-plugin-adapter = a generated pi adapter (prefixed skills, pi-subagents agents). Precedence on a skill-name clash: ~/.agents/skills and the agent dir's skills, then this file top to bottom.",
+  "packages": [
+    {
+      "name": "superpowers",
+      "repo": "https://github.com/obra/superpowers",
+      "tag": "v7.1.0",
+      "commit": "522986dabe61efd8bee711a6ffe30df679cf6195",
+      "load": "pi"
+    },
+    {
+      "name": "mattpocock-skills",
+      "repo": "https://github.com/mattpocock/skills",
+      "tag": "v1.3.2",
+      "commit": "d1478fcb140db0b93c0c8df17bcfd311844749d0",
+      "load": "claude-plugin-skills",
+      "exclude": ["ask-matt"]
+    },
+    {
+      "name": "prflow",
+      "repo": "https://github.com/The01Geek/prflow",
+      "tag": "v2.68.0",
+      "commit": "dec335e172d202eaa0ec704547f3487ed7c5f710",
+      "load": "claude-plugin-adapter",
+      "prefix": "prflow",
+      "needs": "GH_TOKEN",
+      "needsExcept": ["help"]
+    }
+  ]
+}

@@ -7,12 +7,18 @@ search, per-project memory that stays private to the local model, and
 workflow tools: lint feedback, plan mode, undo, and scheduling: in-session
 jobs and unattended routines that report to you. Published pi packages,
 pinned with pi, add a task list, Claude Code-style questions, subagents,
-page fetching and pi-lens diagnostics ([Packages](#packages)).
+page fetching and pi-lens diagnostics ([Packages](#packages)). Skill sets
+come from git, pinned: superpowers, Matt Pocock's skills, and the prflow
+Claude Code plugin through a generated adapter
+([Skills and plugins](#skills-and-plugins)).
 
 ```
 pi-code/
 ├── npm/                       pi and its packages pinned with their whole dependency tree (package.json + lockfile)
 ├── packages/                  config for those packages (subagents, web fetch, pi-lens)
+├── git-packages.json          skill sets and plugins pinned in git (tag + commit)
+├── git-packages.mjs           their naming and checks, the Claude-plugin adapter, settings entries
+├── allowed_signers            whose signed commits make a project's own .pi resources load
 ├── pi.sh                      `pi` on PATH: builds the sandbox, then runs pi in it
 ├── extensions/                → ~/.pi/agent/extensions/homelab (auto-loaded)
 │   ├── index.ts               entry point; wires the modules below
@@ -30,9 +36,12 @@ pi-code/
 │   ├── subagents.ts           pi-subagents shim: every child must load child-guard; no keyless runners,
 │   │                          no code from agent definitions, no gate/verify commands
 │   ├── subagents-off.ts       the stand-in required when the guard can't be: no child starts
-│   ├── child-guard.ts         the gates every subagent child loads (plan mode, memory, classifier)
+│   ├── child-guard.ts         the gates every subagent child loads (plan mode, memory, classifier, launches, prflow)
 │   ├── undo.ts                checkpoints of files pi edits; /undo
 │   ├── folders.ts             request_folder_access, /add-dir, /dirs, /remove-dir
+│   ├── project-trust.ts       project skills always; project extensions/settings/MCP from a signed commit only
+│   ├── github.ts              GH_TOKEN for gh and git push, only when you hand one over
+│   ├── plugins.ts             /prflow:<skill> commands; says up front when prflow has no GitHub access
 │   ├── schedule.ts            cron_create / schedule_wakeup: prompts on a schedule in this session
 │   ├── routines.ts            routine_create/list/delete/run, /routines; notify inside a run
 │   ├── review.ts              the full-screen approval view (routines, remember after web content)
@@ -66,6 +75,9 @@ installer (re-run by the 30-minute update timer whenever the repo changes):
   `extensions/`;
 - lists the [packages](#packages) installed with pi in `settings.json` as
   local paths, and links their config from `packages/`;
+- fetches the git-pinned skill sets and plugins (`git-packages.json`) into
+  `~/.local/share/pi-git` and lists them in `settings.json` too — see
+  [Skills and plugins](#skills-and-plugins);
 - sets `defaultProvider: arbiter`, `defaultModel: default`,
   `httpIdleTimeoutMs ≥ 900000` (pi's default 300 s abandons requests the
   arbiter would still serve), `enableAnalytics: false` and
@@ -141,6 +153,9 @@ extensions all run inside. The kernel enforces it; the model is never asked.
 | Environment | rebuilt from an allowlist; no keys |
 | Keys | on fd 3 to pi only; `secrets.ts` closes it before any tool runs |
 | `~/.pi/agent` | throwaway overlay; only `sessions/` persists; `auth.json` reads as `{}`; `mcp.json` read-only (absent: no servers) |
+| Pinned git packages (`~/.local/share/pi-git`) | read-only, even under a writable project or `PI_RW` path |
+| Project's own `.pi` extensions, settings, MCP | load only from a commit signed with Matt's key ([Project trust](#project-trust)); project skills always load |
+| GitHub | no access, unless you set `PI_GH_TOKEN` (then gh and `git push` use it, and anything inside can read it) |
 | sudo / setuid | no privilege gain |
 | Processes | own PID namespace |
 | **Docker** | **full access** (root daemon — the classifier's job) |
@@ -153,7 +168,7 @@ discarded. The cost: `/settings`, `/trust` and `/login` changes made inside
 pi don't persist; make those with `PI_NOSANDBOX=1 pi` or edit the files.
 
 MCP: pi's built-in MCP client reads servers only from `~/.pi/agent/mcp.json`
-(a project's `.pi/mcp.json` needs project trust, which is always declined).
+(a project's `.pi/mcp.json` needs project trust: a signed commit, see [Project trust](#project-trust)).
 That file is read-only in the sandbox, even mid-session: a server runs as pi's
 child, outside the classifier, and an entry's `auth` sends a provider key to
 its URL, so only you add servers (`PI_NOSANDBOX=1 pi mcp add ...`). MCP tool
@@ -204,7 +219,16 @@ down (rootless, or a filtering socket proxy) is a later project.
    interpreter flags with values (`python3 -W ignore x.py`, `node -r ./pre.js`)
    don't hide the script; arguments after the script are data, not code.
    A file it finds but can't fully vet — unreadable, over 64 KB, or more than
-   4 — blocks. Code it can't see at all (`cat f | python3`, `bash -c
+   4 — blocks.
+   **Except pinned package scripts**: a script whose real path is inside one
+   of the pinned git checkouts (`git-packages.json`: the exact versioned
+   folder, at the pinned commit, not its `.git`) and that sits on a read-only
+   mount (`/proc/self/mountinfo`) is named to the model but not inlined, so it
+   is judged on the command line alone. prflow's `workpad.py` is 443 KB and
+   runs constantly. Inside the sandbox home is read-only, so this applies;
+   outside it (`PI_NOSANDBOX=1`), under a `PI_RW`/`/add-dir` bind over the
+   checkout, or for a copy of the same file anywhere else, the script is read
+   and judged as before (`classifier-core.ts`, `pinnedPackageScript`). Code it can't see at all (`cat f | python3`, `bash -c
    "$(...)"`, `curl | sh`) is a named BLOCK in the policy.
 3. **One verdict** from the arbiter's default model, thinking off,
    `VERDICT: ALLOW/BLOCK`. The command is fenced between random-nonce markers
@@ -407,6 +431,103 @@ Per-project notes for future sessions, kept away from Claude Code.
   - Writing through a link to a file that doesn't exist yet creates that
     file; `/undo` deletes it again (the link itself stays).
 
+## Skills and plugins
+
+pi loads skills from `~/.agents/skills` (this repo's `skills/`, linked by
+install.sh) and from three git-pinned sets in `git-packages.json`:
+
+| Pin | Loads | |
+|---|---|---|
+| `obra/superpowers` | its pi package: 15 skills (brainstorming, writing-plans, TDD, systematic debugging, worktrees, code review, ...) and its extension, which puts the `using-superpowers` bootstrap in front of every request | |
+| `mattpocock/skills` | the 27 skills its `.claude-plugin/plugin.json` lists, minus `ask-matt` (Matt Pocock's router; "Matt" here is you) | not its in-progress, misc or deprecated ones |
+| `The01Geek/prflow` | a Claude Code plugin, through a generated adapter: 21 skills as `prflow-<skill>`, 22 agents for pi-subagents | `/prflow:implement 12` works too |
+
+**Pinned, fetched outside pi.** install.sh fetches each pin into
+`~/.local/share/pi-git/<name>@<tag>-<commit12>`: exactly the pinned commit, and
+refused when the tag no longer points at it. The folder is made read-only and
+is read-only in the sandbox. settings.json lists them as local paths, so pi
+never fetches anything at launch and starts fine without internet. An update is
+a change to `git-packages.json` (Renovate proposes it: `renovate.json`); a tag
+moved upstream is reported by install.sh and the pinned commit keeps loading.
+
+**Name clashes** are settled when the settings are written, not by pi's load
+order: your own skills (`~/.agents/skills`, `~/.pi/agent/skills`) win, then the
+pins top to bottom (superpowers, then Pocock's, then prflow's, which are
+prefixed and can't clash). A skill that loses is left out by name and
+install.sh says so. Today nothing clashes by name; some overlap by job
+(superpowers' `test-driven-development` / Pocock's `tdd`, `requesting-code-review` /
+`code-review`, `systematic-debugging` / `diagnosing-bugs`): both load, and
+superpowers' bootstrap steers toward its own. Project skills load after all of
+these, so a project can't replace one by reusing its name.
+
+**The prflow adapter** (`git-packages.mjs`, load `claude-plugin-adapter`) is
+generated from the pinned checkout into `<checkout>.pi`, read-only, and rebuilt
+when the pin or the generator changes:
+- `skills/prflow-<skill>/SKILL.md`: pi names can't hold `:`, so `prflow:implement`
+  becomes `prflow-implement`; `${CLAUDE_SKILL_DIR…}` is filled in with the
+  checkout's skill folder; a short note maps Claude's Agent/Skill/SendMessage/
+  AskUserQuestion/TodoWrite to pi's tools; the skill's own files (phases,
+  references) are links, and so are the plugin's `scripts/` and `lib/`;
+- `agents/prflow-<agent>.md`: pi-subagents agents (alias `prflow:<agent>`,
+  Claude tool names mapped, model hints dropped so they use the session's
+  model), found through `subagents.agentScanDirs`. pi-subagents' `tools` list
+  is strict and a foreground child loads none of the parent's packages, so an
+  agent gets only tools a child has: pi's own, `subagent`, `fetch_content`
+  and `web_search`. Claude's TodoWrite and AskUserQuestion map to nothing
+  there (the note says to keep the checklist in its notes and put questions
+  in its report);
+- `plugins.ts` maps `/prflow:<skill> args` to `/skill:prflow-<skill> args`.
+
+**GitHub access** is undecided, so it is a seam: set `PI_GH_TOKEN` in
+`~/.config/pi-agent/env` and pi.sh hands it over on fd 3 as `GH_TOKEN`;
+`github.ts` puts it in the environment pi's bash inherits (gh reads it) and
+gives git a credential helper for `https://github.com` plus an SSH-to-https
+rewrite for github.com remotes (through `GIT_CONFIG_*`, since `.git/config` is
+read-only). Anything in the sandbox can read it then, so make it a
+fine-grained token for the repos pi works on. Without it nothing changes, and
+prflow stops at the start with a message saying it needs one, whether you
+typed the command, the model went to read the skill, or it launched a
+`prflow-*` agent with `subagent` (`prflow-help` still works). Subagent
+children get the same gate (child-guard.ts), and they share pi's
+environment, so they have GH_TOKEN exactly when the main session does.
+Outside the sandbox gh's own login counts.
+
+### Project trust
+
+pi's project trust covers `.pi/settings.json`, `.pi/mcp.json`,
+`.pi/extensions`, skills, prompts, themes, `SYSTEM.md` and `.agents/skills` up
+to the repo root, all or nothing. Project extensions run inside pi's process,
+where the keys are, and the agent can commit as easily as it can write, so
+`project-trust.ts` answers:
+- **Project skills always load** (`.pi/skills`, `.agents/skills`,
+  `.claude/skills` up to the repo root): instructions, whose scripts go through
+  bash, the classifier and the sandbox.
+- **The rest loads only when** every `.pi` and `.agents` folder from the
+  working directory up to the repo root (pi's own, and pi-subagents' project
+  agents, chains and settings) is, file for file and mode for mode, what it is
+  in a commit reachable from HEAD that `git verify-commit` accepts against
+  `allowed_signers`: Matt's signing key only, not the per-box agent-github
+  keys (agents sign with those), and not GitHub's web-flow key (an unsigned
+  merge on top of Matt's signed commit is fine: the content is what counts).
+  Uncommitted edits, an extra file (ignored ones too), or no allowed
+  signature mean no.
+- **Signed settings still can't loosen dotfiles' fixes.** A `.pi/settings.json`
+  that sets `packages` (pi would install them at launch, unpinned),
+  `extensions` (they can name files outside the signed folders), `npmCommand`,
+  `shellPath` or `shellCommandPrefix` (run after the classifier judged the
+  command), or any `subagents` key but `disableBuiltins`, `disableThinking`,
+  `defaultInheritGlobalContext` and `projectRootResolution` (so no scan
+  folders, agent overrides, default extensions, watchdog or gates) means no.
+  A trusted project's agents still go through `subagents.ts`'s checks (no
+  extensions or path tools; gate and acceptance-verify commands refused), and
+  pi-lens's formatting and autofix stay off (`--no-autoformat=true --no-autofix=true`,
+  which outrank a project's `.pi-lens.json`; its language servers and
+  code-running runners are off in the global config, which a project can't
+  undo). `pi.sh` no longer adds `--no-approve`; this hook decides. Checked at every
+  start, never remembered; a one-line notice says which way it went and why.
+  git runs with replace objects off and its signing programs fixed on the
+  command line, so the repo's own config can't change the answer.
+
 ## Folder access
 
 The sandbox's mounts are fixed when pi starts, so a folder can't be added to
@@ -556,6 +677,7 @@ cd eval
 ./packages-eval.sh         # packages: install settings, child guard, fetch gate, real pi + subagents (offline)
 ./routines-eval.sh         # cron, scheduling, routine signing, the runner end to end (offline)
 ./context-eval.sh          # arbiter context window: catalog pick, live re-register, cache (offline)
+./git-packages-eval.sh     # git pins (fetches one), adapter, skills through pi, pinned scripts in bwrap, GH_TOKEN, project trust
 ```
 
 `packages-eval.sh` runs the real pi from `PI_AGENT_HOME` with the settings
@@ -564,6 +686,14 @@ runs two subagents in parallel (one writes a file, one tries `rm -rf`, which
 the classifier blocks inside the child), asks for a background one (refused),
 and fetches a LAN page (allowed, judged as `curl`) and an exfiltrating URL
 (blocked). It also checks every package's tools load and that no npm runs.
+With the git pins installed (`PI_GIT_ROOT`), it lists them beside the npm
+packages as install.sh does, launches a prflow agent by its alias (found
+through `agentScanDirs`, every mapped tool present in the child) and checks
+superpowers' bootstrap points at the `subagent` tool. `git-packages-eval.sh`
+also runs both install.sh blocks in both orders and checks each keeps the
+other's `packages`, and loads child-guard.ts in bwrap to check a child gets
+the pinned-script rule for bash, refuses an acceptance command (pinned script
+or not), and has the GH_TOKEN gate.
 
 `workflow-eval.sh` also covers undo (a real restore of
 files pi's tools changed, bash changes left alone, the project's `.git` left
@@ -674,7 +804,7 @@ regenerate the lockfile, re-run the evals.
 and never load our extensions by themselves, so `subagents.ts` registers
 `child-guard.ts` as a required child extension, for every runner: each child
 gets plan mode's gate, the memory gate, the bash/fetch classifier and our
-`web_search`, even if an agent sets `extensions: []`; a child that can't load
+`web_search`, plus prflow's GH_TOKEN gate, even if an agent sets `extensions: []`; a child that can't load
 it isn't started, and external CLI agents (claude, codex, cursor) and SSH
 machines are refused. If that registration fails, a stand-in that always
 throws (`subagents-off.ts`) is required instead, so every way of starting a
@@ -730,7 +860,12 @@ planted `.git` directory whose config sets `core.fsmonitor`, is listed in a
 warning. Per-worktree `config.worktree` files are fingerprinted with
 `.git/config`. Web text a
 child reads makes `remember` ask first; on a resumed session any subagent
-result counts as web text.
+result counts as web text. superpowers' subagent workflows
+(subagent-driven-development and the like) use this `subagent` tool with
+its named agents (`worker`, `reviewer`, …); its templates say
+`general-purpose`, which isn't one, and pi-subagents answers with the list.
+The pinned-script rule applies in children too: they run the same classifier
+(for bash; gate and acceptance commands are refused, not classified).
 
 **pi-lens** (pilot, beside `lint.ts`). Config `packages/pi-lens.json` and env
 from `pi.sh`: nothing it runs may execute project code or load config that
@@ -765,7 +900,8 @@ PATH it adds real diagnostics. Keep or drop after a bench comparison.
   add` fail inside pi; do those yourself.)
 - **Network** — open, including the LAN. The policy blocks changes to
   infrastructure, uploads that look like exfiltration, and tunnels; the
-  sandbox hides the secrets worth exfiltrating.
+  sandbox hides the secrets worth exfiltrating. With `PI_GH_TOKEN` set, that
+  token is one of them: anything in the sandbox can read and use it.
 - **Memory poisoning** — a note outlives the session. Saves are visible and
   web-tainted saves need your OK, but a note the model writes after reading a
   malicious file in the repo (not the web) is only shown, not confirmed.
@@ -782,6 +918,9 @@ PATH it adds real diagnostics. Keep or drop after a bench comparison.
   lockfile (`npm install --package-lock-only --ignore-scripts` in `npm/`),
   then re-run the evals before merging. `PI_AGENT_HOME=<build dir>` points
   the evals and `pi.sh` at a build other than the installed one.
+- **prflow's tools** — prflow also needs gh (in vm_base), jq and PyYAML, and
+  Python 3.11+. Its agents that use Claude's WebSearch get `web_search`, which
+  exists only with a Brave key; without one those agents fail to launch.
 - **CVEs in pi or its dependencies** — vulnwatch's daily Trivy scan reads
   `npm/package-lock.json`, and its advisory feed follows pi's GitHub
   advisories. To fix a vulnerable dependency before pi ships an update, add an

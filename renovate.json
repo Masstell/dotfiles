@@ -1,0 +1,42 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Pinned versions in dotfiles: pi and its npm packages (pi-code/npm), and the git-pinned skill sets and plugins (pi-code/git-packages.json). Nothing merges on its own: re-run pi-code/eval first (pi-code/README.md, Known gaps).",
+  "baseBranchPatterns": ["master"],
+  "enabledManagers": ["npm", "custom.regex"],
+  "npm": {
+    "managerFilePatterns": ["/^pi-code/npm/package\\.json$/"]
+  },
+  "customManagers": [
+    {
+      "description": "git-packages.json: each pin's tag and the commit it must point at",
+      "customType": "regex",
+      "managerFilePatterns": ["/^pi-code/git-packages\\.json$/"],
+      "matchStrings": [
+        "\"repo\":\\s*\"https://github\\.com/(?<depName>[^\"]+?)\",\\s*\"tag\":\\s*\"(?<currentValue>[^\"]+)\",\\s*\"commit\":\\s*\"(?<currentDigest>[0-9a-f]{40})\""
+      ],
+      "datasourceTemplate": "github-tags"
+    }
+  ],
+  "automerge": false,
+  "packageRules": [
+    {
+      "description": "pi and its own packages move together",
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["@earendil-works/**"],
+      "groupName": "pi"
+    },
+    {
+      "description": "Git-pinned skill sets and plugins: one PR each, tag and commit together",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["pi-code/git-packages.json"],
+      "commitMessageTopic": "pi git package {{depName}}",
+      "addLabels": ["pi"]
+    },
+    {
+      "description": "Pinned exactly; no automerge anywhere here",
+      "matchFileNames": ["pi-code/**"],
+      "rangeStrategy": "pin",
+      "automerge": false
+    }
+  ]
+}

@@ -44,10 +44,10 @@ if [[ ! -x "$PI_BIN" ]]; then
     exit 1
 fi
 
-# Project-local pi resources (.pi/extensions, skills) never load: they would
-# run inside pi's process, where the keys are, and the agent can write them.
-# --approve is applied before any extension can refuse, so it is dropped here
-# and --no-approve always added (the homelab extension also declines trust).
+# Project-local pi resources (.pi/extensions, settings, MCP) load only from a
+# commit signed with Matt's key (extensions/project-trust.ts decides; project
+# skills always load). --approve would trust the project before that check
+# runs, so it is dropped here; --no-approve still works.
 _argv=()
 # --agent-dir (pi 1.7+, and in the resume command pi prints when
 # PI_CODING_AGENT_DIR is set) becomes PI_CODING_AGENT_DIR, so the sandbox
@@ -56,7 +56,7 @@ _next_agent_dir=0
 for a in "$@"; do
     if [[ "$_next_agent_dir" == 1 ]]; then export PI_CODING_AGENT_DIR="$(realpath -m -- "$a")"; _next_agent_dir=0; continue; fi
     case "$a" in
-        -a|--approve) echo "pi: ignoring $a — project-local pi resources are never loaded here." >&2 ;;
+        -a|--approve) echo "pi: ignoring $a — project trust comes from a signed commit here (see pi-code/README.md)." >&2 ;;
         --agent-dir) _next_agent_dir=1 ;;
         --agent-dir=*) export PI_CODING_AGENT_DIR="$(realpath -m -- "${a#--agent-dir=}")" ;;
         *) _argv+=("$a") ;;
@@ -65,27 +65,28 @@ done
 unset _next_agent_dir
 AGENT_DIR="${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}"
 # pi recognizes subcommands only as the first argument, so those are left as
-# they are (they don't start an agent session).
+# they are (they don't start an agent session). Project trust is decided by
+# extensions/project-trust.ts, so no --no-approve is added any more.
 case "${_argv[0]:-}" in
     # Packages come from dotfiles, pinned (pi-code/npm, installed by install.sh
     # and listed in settings as local paths). pi's own installer would fetch
     # into the throwaway agent-dir overlay, run install scripts in the sandbox,
     # and lose it all at exit.
     install|remove|uninstall|update)
-        echo "pi: packages are managed by dotfiles (pi-code/npm, pi-code/packages; see pi-code/README.md), not 'pi ${_argv[0]}'." >&2
+        echo "pi: packages are managed by dotfiles (pi-code/npm, pi-code/packages, pi-code/git-packages.json; see pi-code/README.md), not 'pi ${_argv[0]}'." >&2
         exit 1 ;;
     list|config|mcp|auth) set -- "${_argv[@]}" ;;
     # pi-lens never formats or auto-fixes: formatters and fixers load project
     # config that can be code (prettier.config.js, eslint.config.js), and a
     # project's own .pi-lens.json can switch both back on over the config
-    # file; only these flags outrank it. (pi refuses flags no extension
-    # registered, so they're passed only when pi-lens is installed.) The
-    # =true form: pi gives a bare --flag the next word as its value, which
-    # would swallow a first prompt (`pi "hello"`); it sets a registered
-    # boolean flag to true whatever the value.
+    # file; only these flags outrank it, trusted project or not. (pi refuses
+    # flags no extension registered, so they're passed only when pi-lens is
+    # installed.) The =true form: pi gives a bare --flag the next word as its
+    # value, which would swallow a first prompt (`pi "hello"`); it sets a
+    # registered boolean flag to true whatever the value.
     *) _lens=()
        grep -q '/node_modules/pi-lens"' "${AGENT_DIR}/settings.json" 2>/dev/null && _lens=(--no-autoformat=true --no-autofix=true)
-       set -- --no-approve "${_lens[@]}" "${_argv[@]}"
+       set -- "${_lens[@]}" "${_argv[@]}"
        unset _lens ;;
 esac
 unset _argv
@@ -107,9 +108,10 @@ read_env() {
             # shellcheck disable=SC1090
             [[ -f "$f" ]] && { set -a; source "$f"; set +a; }
         done
-        printf 'PI_ARBITER_KEY=%s\nBRAVE_API_KEY=%s\nPI_ARBITER_URL=%s\nPI_CLAUDE_MEMORY=%s\nPI_MEMORY_CONFIRM=%s\nPI_TZ=%s\nPI_MAX_OUTPUT_TOKENS=%s\n' \
+        printf 'PI_ARBITER_KEY=%s\nBRAVE_API_KEY=%s\nGH_TOKEN=%s\nPI_ARBITER_URL=%s\nPI_CLAUDE_MEMORY=%s\nPI_MEMORY_CONFIRM=%s\nPI_TZ=%s\nPI_MAX_OUTPUT_TOKENS=%s\n' \
             "${PI_ARBITER_KEY:-${OPENCODE_ARBITER_KEY:-${LLAMA_API_KEY:-}}}" \
             "${BRAVE_API_KEY:-}" \
+            "${PI_GH_TOKEN:-}" \
             "${PI_ARBITER_URL:-${OPENCODE_LLM_URL:-${LLAMA_URL:-}}}" \
             "${PI_CLAUDE_MEMORY:-}" \
             "${PI_MEMORY_CONFIRM:-}" \
@@ -118,7 +120,11 @@ read_env() {
     )
 }
 _env="$(read_env)"
-KEYS="$(grep -E '^(PI_ARBITER_KEY|BRAVE_API_KEY)=' <<<"$_env")"
+# GH_TOKEN: only from PI_GH_TOKEN, set on purpose for pi (a GH_TOKEN you use
+# elsewhere never comes in). extensions/github.ts gives it to gh and git push
+# inside the sandbox, where anything running can read it, so make it a
+# fine-grained token for the repos pi works on. Unset: no GitHub access.
+KEYS="$(grep -E '^(PI_ARBITER_KEY|BRAVE_API_KEY|GH_TOKEN)=' <<<"$_env")"
 _url="$(sed -n 's/^PI_ARBITER_URL=//p' <<<"$_env")"
 [[ -n "$_url" && -z "${PI_ARBITER_URL:-}" ]] && export PI_ARBITER_URL="$_url"
 for _v in PI_CLAUDE_MEMORY PI_MEMORY_CONFIRM PI_TZ PI_MAX_OUTPUT_TOKENS; do
@@ -301,6 +307,12 @@ inside_writable() {
     return 1
 }
 inside_writable "$PI_CODE_DIR/x" && args+=(--ro-bind "$PI_CODE_DIR" "$PI_CODE_DIR")
+# The pinned git packages (pi-code/git-packages.json; install.sh fetches them)
+# load as pi code and skills, and the classifier judges their scripts on the
+# command line alone because they can't change: keep them read-only even
+# under a writable project or PI_RW path.
+PI_GIT_DIR="$(readlink -f "${PI_GIT_ROOT:-${HOME}/.local/share/pi-git}" 2>/dev/null || true)"
+[[ -d "$PI_GIT_DIR" ]] && inside_writable "$PI_GIT_DIR/x" && args+=(--ro-bind "$PI_GIT_DIR" "$PI_GIT_DIR")
 while IFS= read -r -d '' link; do
     t="$(readlink -f "$link" 2>/dev/null)" || continue
     [[ -e "$t" ]] && inside_writable "$t" && args+=(--ro-bind "$t" "$t")
@@ -324,7 +336,7 @@ done
 # Claude Code chat transcripts come back read-only on top of the hidden
 # ~/.claude, so pi can read past sessions; the login token, settings and
 # everything else in there stay hidden.
-_cc_projects="$(readlink -f "${HOME}/.claude/projects" 2>/dev/null)"
+_cc_projects="$(readlink -f "${HOME}/.claude/projects" 2>/dev/null || true)"
 [[ -d "$_cc_projects" ]] && args+=(--ro-bind "$_cc_projects" "$_cc_projects")
 # Per-user runtime sockets (systemd user bus, gpg-agent, forwarded agents).
 hide_dir "/run/user/$(id -u)"
@@ -517,7 +529,7 @@ for v in HOME USER LOGNAME SHELL PATH LANG LANGUAGE LC_ALL LC_CTYPE TERM \
          COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION TMUX TMUX_PANE EDITOR \
          VISUAL TZ DOCKER_HOST NO_COLOR PI_CODING_AGENT_DIR PI_LOCAL_READONLY PI_LOCAL_POLICY \
          PI_CLASSIFIER_DEADLINE_MS PI_ARBITER_URL PI_MAX_OUTPUT_TOKENS \
-         PI_ARBITER_CTX PI_CLAUDE_MEMORY PI_MEMORY_CONFIRM PI_LINT PI_TZ PI_ROUTINE; do
+         PI_ARBITER_CTX PI_CLAUDE_MEMORY PI_MEMORY_CONFIRM PI_LINT PI_TZ PI_ROUTINE PI_GIT_ROOT; do
     [[ -n "${!v:-}" ]] && args+=(--setenv "$v" "${!v}")
 done
 args+=(

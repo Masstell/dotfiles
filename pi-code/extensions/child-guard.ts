@@ -11,6 +11,7 @@
 //   subagent launches          a child's own launches get the same checks: no
 //                              keyless background runner, no agent definition
 //                              that loads code, no gate/acceptance commands
+//   plugin gate (plugins.ts)   no GH_TOKEN: no gated prflow skill read, no prflow agent launched
 // plus our Brave web_search (the key is on fd 3, so pi-web-access can't have it).
 //
 // The keys, plan mode and the memory folder live on globalThis, which a
@@ -20,6 +21,7 @@
 // running a child whose every bash call would be blocked.
 
 import registerClassifier from "./bash-classifier.ts";
+import registerPlugins from "./plugins.ts";
 import { isWebUse, memoryGate } from "./memory.ts";
 import { planGate } from "./plan-mode.ts";
 import { readSecrets } from "./secrets.ts";
@@ -50,5 +52,8 @@ export default function childGuard(pi: any) {
     }
   });
   registerClassifier(pi, secrets);
+  // The same GH_TOKEN gate as the main session. A child shares pi's
+  // environment, so it has GH_TOKEN exactly when the parent does (github.ts).
+  registerPlugins(pi);
   registerWebSearch(pi, secrets);
 }

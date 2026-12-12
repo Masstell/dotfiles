@@ -15,11 +15,16 @@
 //   routines          routine_create: scheduled unattended runs that survive restarts; notify
 //   undo              checkpoints of the files pi edits; /undo puts them back
 //   folders           request_folder_access, /add-dir, /dirs: more writable folders from the chat
+//   project-trust     project skills always; project extensions/settings/MCP only from a signed commit
+//   github            GH_TOKEN for gh and git push, only when one was handed over on fd 3
+//   plugins           /prflow:<skill> commands; a plugin that needs a GH_TOKEN says so up front
 //
 // Published packages do the rest (pinned in pi-code/npm, loaded from the
 // installed tree by settings.json `packages`, see install.sh): rpiv-todo
 // (todo, /todos), rpiv-ask-user-question (ask_user_question), pi-subagents
 // (subagent), pi-web-access (fetch_content, get_search_content) and pi-lens.
+// Pinned git packages (pi-code/git-packages.json): superpowers,
+// mattpocock/skills and prflow (through a generated adapter, see plugins).
 
 import registerArbiter from "./arbiter-provider.ts";
 import registerClassifier from "./bash-classifier.ts";
@@ -33,6 +38,9 @@ import registerSchedule from "./schedule.ts";
 import registerRoutines from "./routines.ts";
 import registerUndo from "./undo.ts";
 import registerFolders from "./folders.ts";
+import registerProjectTrust from "./project-trust.ts";
+import registerGithub from "./github.ts";
+import registerPlugins from "./plugins.ts";
 import { readSecrets } from "./secrets.ts";
 
 export default async function (pi: any) {
@@ -50,10 +58,16 @@ export default async function (pi: any) {
   // Every subagent child loads the same gates (child-guard.ts); this also
   // blocks the subagent tool if that can't be arranged.
   registerSubagents(pi);
-  // A project's own .pi/extensions and skills would run inside pi's process,
-  // where the keys are, and the agent can write them. Decline every project,
-  // whatever trust.json or defaultProjectTrust say (a user extension's answer wins).
-  pi.on("project_trust", async () => ({ trusted: "no" }));
+  // A project's own .pi/extensions would run inside pi's process, where the
+  // keys are, and the agent can write them: trust only what a commit signed
+  // with Matt's key holds (project-trust.ts). This answer wins over trust.json
+  // and defaultProjectTrust. If that module fails to load, decline outright.
+  try {
+    registerProjectTrust(pi);
+  } catch (err: any) {
+    console.error(`homelab extensions: project trust failed to load, declining every project: ${String(err?.message || err)}`);
+    pi.on("project_trust", async () => ({ trusted: "no" }));
+  }
   for (const [name, register] of [
     ["arbiter provider", registerArbiter],
     ["advisor", registerAdvisor],
@@ -63,6 +77,8 @@ export default async function (pi: any) {
     ["routines", registerRoutines],
     ["undo", registerUndo],
     ["folders", registerFolders],
+    ["github", registerGithub],
+    ["plugins", registerPlugins],
     // Routine runs (and background subagent runners) are headless: nothing to schedule into.
     ...(process.env.PI_SUBAGENT_CHILD || process.env.PI_ROUTINE ? [] : ([["schedule", registerSchedule]] as const)),
   ] as const) {

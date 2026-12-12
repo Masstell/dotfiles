@@ -5,4 +5,5 @@ set -euo pipefail
 _HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 JITI="$(find "${HOME}/.local/share/pi-agent/current/lib/node_modules/jiti/lib" -name 'jiti-cli.mjs' 2>/dev/null | head -1)"
 [[ -n "$JITI" ]] || { echo "memory-eval: pi not installed (jiti not found) — run install.sh" >&2; exit 2; }
-exec node "$JITI" "${_HERE}/memory-eval.ts" "$@"
+# NODE_PATH: pi's own packages (typebox), for the extension itself.
+NODE_PATH="${HOME}/.local/share/pi-agent/current/lib/node_modules" exec node "$JITI" "${_HERE}/memory-eval.ts" "$@"

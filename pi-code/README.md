@@ -27,10 +27,11 @@ pi-code/
 │   ├── plan-mode.ts           /plan: investigate and plan, no file changes
 │   ├── subagent.ts            subagent tool: parallel workers with their own context
 │   ├── todo.ts                todo_write tool: a visible task checklist; /todos
-│   ├── undo.ts                snapshot the project before each prompt; /undo
+│   ├── undo.ts                checkpoints of files pi edits; /undo
 │   ├── folders.ts             request_folder_access, /add-dir, /dirs, /remove-dir
 │   ├── schedule.ts            cron_create / schedule_wakeup: prompts on a schedule in this session
 │   ├── routines.ts            routine_create/list/delete/run, /routines; notify inside a run
+│   ├── review.ts              the full-screen approval view (routines, remember after web content)
 │   ├── routines-core.ts       routine files: validation, signing, state, the run prompt
 │   └── cron.ts                5-field cron in a named time zone (shared with the runner)
 ├── routines/
@@ -79,6 +80,11 @@ loaded model raises it; and a smaller window only takes effect once a reply
 from that model confirms it. With nothing loaded and nothing confirmed yet it
 falls back to 32768. `PI_ARBITER_CTX=<tokens>` pins it and turns this off.
 
+A reply may be up to 32,000 tokens, thinking included: Claude Code's default
+max output for a model it doesn't know. `PI_MAX_OUTPUT_TOKENS` overrides it,
+like `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, set in the environment or in the env
+file below (the launcher passes it into the sandbox).
+
 Keys go in `~/.dotfiles/.env` (or `~/.config/pi-agent/env`):
 
 ```bash
@@ -98,7 +104,8 @@ PI_NOSANDBOX=1 pi           # no sandbox: loud warning, stricter host policy
 ```
 
 `/advisor [model=<name>] <question>` asks the advisor yourself; the answer
-lands in the conversation so the agent sees it too.
+lands in the conversation so the agent sees it too. It has no deadline, so
+Esc cancels it.
 
 Folders outside the project are added from the chat, not at launch: pi asks
 (`request_folder_access`) when the task needs to write somewhere, or you type
@@ -214,16 +221,33 @@ is the gap in it.
 ## Advisor
 
 `ask_advisor` (for the agent) and `/advisor` (for you) send a focused
-question, a summary, and the tail of the conversation to a model in a fresh
-context with no tools. By default that's the arbiter's default model — no
-swap, no cost to anyone else.
+question, a summary, and the conversation as pi holds it (after compaction)
+to a model in a fresh context with no tools. By default that's the arbiter's
+default model — no swap, no cost to anyone else.
+
+- The answer may be up to 32,000 tokens (Claude Code's default max output;
+  `PI_MAX_OUTPUT_TOKENS` changes it). The window is split the way pi splits
+  its own: the conversation is cut to its newest part only if it doesn't fit
+  the answering model's window (`n_ctx` from the arbiter catalog) while
+  leaving pi's compaction reserve (`compaction.reserveTokens`, 16,384 by
+  default) plus pi's safety margin, and the answer gets what is left, up to
+  its max. So a 32k model sees ~12k tokens of conversation and has ~16k to
+  answer. The answer says when the conversation was shortened, or when none
+  of it fit. If the question and summary alone leave no room to answer in
+  that window, nothing is sent and it says so. An unknown window means it
+  goes whole.
+- It waits for the answer however long it takes: streamed over node:http, no
+  deadline once the request is sent, and a sent request is never sent again:
+  only 429 and 503, which turn a request away before any work, are retried
+  (not a proxy's 502/504/408). Each question opens its own connection, so a
+  kept-alive socket the server just closed can't eat it. TCP keepalive
+  notices a peer that has gone.
 
 Naming another model (`model: "gemma"`, matched against the catalog) only
 works with a model-swap key, which the advisor detects on its own: a swap key
 answers an unknown model id with `404 model_not_found` before unloading
 anything, a standard key quietly serves the default. With a standard key it
-says so and uses the default. Swaps evict the default for every client, so
-they have a cooldown (`PI_ADVISOR_SWAP_COOLDOWN_S`, default 300).
+says so and uses the default. When to swap models back is the arbiter's call.
 
 ## Web
 
@@ -240,24 +264,29 @@ Per-project notes for future sessions, kept away from Claude Code.
   (`name`, `description`, `keywords`, `type`, `source`, `updated`). The
   project is the git root shared by worktrees, else the working directory.
   `pi.sh` binds only that one folder writable.
-- **Index:** built by code from the notes, capped at ~4k tokens, and frozen
+- **Index:** built by code from the notes, up to 25 KB like Claude Code's
+  MEMORY.md, and frozen
   for the session (rebuilt at session start and after compaction), so the
   prompt cache survives. It tells the model notes are hints to verify, not
   instructions.
 - **Recall:** each message you send is keyword-matched (plurals folded)
-  against every note; at most two strong matches (~600 tokens each) are
+  against every note; up to two strong matches, whole, are
   added, each once per session. No model calls. A note saved mid-session is
   recallable at once and joins the index next session.
 - **Writes:** only through `remember` / `forget`. Checked in code: kebab-case
-  names, size, secret patterns, 60 notes per project. A note that looks like
+  names and secret patterns. A note that looks like
   an existing one gets a warning: the model updates that note, or saves anyway
   with `distinct: true`. Every save shows a notice. Once the session has read
   web content (web tools, curl/wget, URLs, `gh issue/pr`), `remember` and
   `forget` ask you first (headless runs refuse); package installs and your
-  own `!` commands don't count. `/memories confirm off`, or
+  own `!` commands don't count. A save is shown whole, in the same
+  full-screen review routines use (type `approve` after its end has been
+  on screen), so what you approve is exactly what is signed. `/memories confirm off`, or
   `PI_MEMORY_CONFIRM=0` in `~/.config/pi-agent/env`, turns the asking off;
   such notes are still marked `agent+web`.
-  Updates and `forget` move the old version to `archive/`. Shell and file
+  Updates and `forget` move the old version to `archive/`. A note file is
+  read whole only once its signature checks out (checked as it streams),
+  so a huge planted file costs a read, not pi's memory. Shell and file
   tools are blocked from the folder, and both classifier policies say so.
 - **`/memories`** — `list`, `show <name>`, `forget <name>`,
   `restore <name>`, `claude on|off`, `confirm on|off`.
@@ -306,21 +335,42 @@ Per-project notes for future sessions, kept away from Claude Code.
   one line when everything is done). One item is in progress at a time. The
   list is kept in the session, so `/tree`, `/fork` and `/resume` show the
   list as it was at that point. `/todos` prints it.
-- **Undo** (`undo.ts`): before each prompt you send, pi snapshots the
-  project's files; `/undo` lists your recent prompts and puts the files back
-  as they were before the one you pick, after showing which files change.
-  - It catches every change, by edit, write, bash or a worker, and works in
-    folders that aren't git repos. Files your `.gitignore` lists are left
-    alone. The conversation isn't rewound (`/tree` does that); the model is
-    told which files the undo changed.
-  - The state just before an undo becomes a checkpoint too, so `/undo`
-    again brings the changes back.
-  - Snapshots live in a git store of their own,
-    `~/.local/state/pi-undo/<project>`, never in the project's `.git`. The
-    agent can write that store, so undo's git calls ignore its config and
-    hooks (nothing planted there runs), and a restore only writes inside the
-    project. Off for projects over 20,000 files or 500 MB, for read-only
-    sessions and in print mode.
+- **Undo** (`undo.ts`), Claude Code's checkpoint model: each prompt you send
+  starts a checkpoint, and just before pi's `edit` or `write` tool changes a
+  file, pi keeps a copy of it as it was (once per file per checkpoint).
+  `/undo` lists your recent prompts (the last 100) and puts the files pi
+  changed back as they were before the one you pick, deleting files pi
+  created since, after showing which files change.
+  - Only `edit`/`write` changes are tracked. What bash commands (or workers)
+    change isn't, like Claude Code; `/undo` says so each time. Files outside
+    the project (folders added with `/add-dir`) aren't tracked. A message you
+    type while pi is working starts its own checkpoint when pi takes it. The conversation isn't rewound (`/tree` does
+    that); the model is told which files the undo changed.
+  - The files just before an undo become a checkpoint too (a path that bash
+    turned into a link is saved as that link), so `/undo` again brings the
+    changes back. A path that is now a folder, FIFO or device is left alone.
+  - Copies live in a folder of their own,
+    `~/.local/state/pi-undo/<project>/files`, named by their SHA-256, never in
+    the project's `.git`; the checkpoints are entries in the session, so they
+    survive `/resume`. The agent can write that folder, so a copy is used
+    only if it still matches its hash, nothing there runs, and a restore only
+    writes inside the project (never through a link out of it). Off for
+    read-only sessions and in print mode.
+  - Like Claude Code (`cleanupPeriodDays`, 30), a copy no checkpoint of the
+    starting session needs is deleted at session start once it hasn't been
+    saved or reused for 30 days. Each session marks the copies its
+    checkpoints need as used when it starts and at every new checkpoint, so
+    a session in use keeps them. Marking leaves a marker file first, and a
+    cleanup that has set a copy aside to delete it checks for one before it
+    does, so a session marking a copy while another session cleans up
+    keeps it (writing it back if needed). A copy a cleanup had already
+    decided to delete before the marking started is gone: it hadn't been
+    used for 30 days.
+  - Of the 100 checkpoints kept, ones that saved no file (a question, a
+    scheduled job's check) are dropped first, so they never push out ones
+    that can bring files back.
+  - Writing through a link to a file that doesn't exist yet creates that
+    file; `/undo` deletes it again (the link itself stays).
 
 ## Folder access
 
@@ -362,30 +412,60 @@ or "look again in 10 minutes":
   status line with the next run.
 - Same rules as Claude Code: a job fires only while pi is idle, as a new
   message; recurring jobs run a fixed per-job delay late (up to half their
-  period, at most 30 min) and expire after 7 days (one final run, then gone);
+  period, at most 30 min) and expire after 30 days (one final run, then gone);
   jobs end with the session (they survive `/reload`). Interactive only.
 
 **From now on, unattended** (`routines.ts`, `routines/`), for "check every
 10 minutes that the downloads VPN is up":
 
 - `routine_create` proposes a routine (name, cron, prompt, start directory,
-  timeout). You approve it on screen; only then is it saved, signed, to
-  `~/.local/share/pi-routines/<name>.json`.
+  timeout). You approve it on screen, in pi's own UI: the whole prompt,
+  scrolled with the arrow and page keys, exactly as it will be signed (control
+  and invisible characters shown as `⟨U+XXXX⟩`, in the details too). It
+  covers the whole screen, so what it counts as seen was on screen. To
+  approve, you type the word `approve` into its answer line and press Enter,
+  once the end of the prompt has been on screen. Nothing typed by accident
+  when it opens can approve: Enter with anything else in the line (or
+  nothing) declines, as does Esc; Tab and the arrows only scroll, and a
+  paste is ignored. The view hides while another dialog (another tool's
+  approval) is on top of it, and shows again when it is back on top; and
+  the tools that ask you (`routine_create`, `routine_delete`,
+  `request_folder_access`, `remember`, `forget`, `ask_user`) run one at a
+  time, never in parallel with the other tool calls of the same message.
+  Only then is it saved, signed, to `~/.local/share/pi-routines/<name>.json`, and
+  `routine_create` reads it back as the runner will: if it wouldn't load, it
+  says so rather than "created", and the folder is left as it was (the
+  previous version, when replacing, is put back, unless the runner has
+  already seen the new one and would refuse the old, which it then says).
+  Two sessions saving the same name at once don't interleave: the second is
+  refused while the first holds `.<name>.lock`.
+  Every file in the folder is checked, however many there are, so planted
+  files can't crowd out an approved routine.
 - The `pi-routines` service (Ansible `vm_base`, every pi VM) checks each
   minute and starts due routines through the normal launcher: each run is a
-  fresh pi in the sandbox, bash judged by the classifier, keys on fd 3. At
-  most 2 run at once (`PI_ROUTINES_MAX`); a routine never overlaps itself;
-  a run is stopped at its timeout; minutes missed while the VM was down are
+  fresh pi in the sandbox, bash judged by the classifier, keys on fd 3. All
+  due routines start at once (the arbiter queues; `PI_ROUTINES_MAX` sets a
+  limit if a machine wants one); a routine never overlaps itself; a run is
+  stopped at its timeout if it has one (none by default); minutes missed while the VM was down are
   not made up. It survives pi restarts and reboots, and restarts itself after
-  a dotfiles update changes its code.
+  a dotfiles update changes its code: it starts no new run, waits for the
+  running ones to end, then restarts. A run that hangs would hold that up
+  (and every routine with it), so you're told once which run it waits on.
+  Runs that were waiting for a slot (`PI_ROUTINES_MAX`) when it began
+  aren't counted as run: a run-now request stays queued for the restarted
+  service, and a scheduled minute is left unrecorded.
 - Each run is told what the previous run found, so it can tell "newly broken"
   from "still broken". It calls `notify` only when something needs you
   (broken, recovered, or it couldn't check); the service sends that through
   the notify command (below). A run that fails to finish (timeout,
-  arbiter down, pi error) is posted once, and again when runs work again.
+  arbiter down, pi error) is posted once, and again when runs work again. A
+  run still going when the next is due is posted once per run (the due run
+  is skipped).
   Silence means all is as expected.
-- `routine_list` (or `/routines`) shows each routine's schedule, next run and
-  last result; `routine_run` / `/routines run <name>` runs one now;
+- `routine_list` (or `/routines`) shows each routine's schedule, next run,
+  whether a run is going (since when) and its last result; `routine_run` / `/routines run <name>` runs one now
+  (within a minute; if a run of it is still going, once that ends; if the
+  service is waiting to restart for new code, after the restart; it says which);
   `routine_delete` / `/routines delete <name>` stops it.
 - Around DST changes it behaves like cron: a job pinned to an hour runs once
   when clocks fall back, and one skipped when they spring forward runs right
@@ -407,16 +487,22 @@ or "look again in 10 minutes":
     at approval); pi.sh refuses to start it anywhere else and does no git
     discovery for it. No hidden folder in home (`~/.local`, `~/.config` ...)
     is ever a writable project.
-  - Limits: 5 notify messages per run, 6 posts per routine per hour, a run
-    at most every 5 minutes on request; the previous run's output reaches the
-    next run capped and quoted as data.
+  - At most 6 alert messages per routine per hour, so a broken routine can't
+    flood your phone. An alert too big for one Matrix event (Synapse
+    refuses events over 64 KiB) goes out as several messages, and each
+    counts. When the hour's 6 run out partway through an alert, the rest
+    isn't sent, and the last message that is says how many parts were left
+    out and until when the routine is muted. Failure, recovery and "still
+    going" notices always go out (once per change) but count too. The previous run's output reaches the next run quoted as data,
+    shortened only to fit one command-line argument (and stored no bigger).
 - Where alerts go is the machine's choice, not this repo's: the service
   pipes each message to the notify command, `$PI_ROUTINES_NOTIFY` or else
   `~/.config/pi-agent/notify` (hidden from the sandbox), and exit 0 means
   delivered. Any executable that reads a message on stdin works (a chat bot,
   ntfy, mail); the homelab's Ansible installs one. Without one, alerts are
-  only logged. Failure and recovery messages wait in an outbox until the
-  command takes them.
+  only logged. Failure, recovery and change messages wait in an outbox until
+  the command takes them; a long one resumes after the last part that went
+  out.
 - Logs: `journalctl -u pi-routines`. State per routine:
   `~/.local/state/pi-routines/<name>.json` (read-only inside the sandbox).
 
@@ -434,9 +520,10 @@ cd eval
 ./context-eval.sh          # arbiter context window: catalog pick, live re-register, cache (offline)
 ```
 
-`workflow-eval.sh` also covers the task list and undo (a real restore,
-ignored files, the project's `.git` left alone, a planted fsmonitor/hook
-that must not run).
+`workflow-eval.sh` also covers the task list and undo (a real restore of
+files pi's tools changed, bash changes left alone, the project's `.git` left
+alone, a tampered copy refused, no writing through a link out of the
+project).
 
 ### Coding bench
 

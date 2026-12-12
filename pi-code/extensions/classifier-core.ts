@@ -85,8 +85,6 @@ export function fastPathSafe(cmd: string): boolean {
 export type VettedFile = { path: string; kind: string; body: string };
 export type Scan = { files: VettedFile[]; block?: string };
 
-const MAX_BYTES = 64 * 1024;
-const MAX_FILES = 4;
 
 // Interpreters whose first non-flag argument is a script they execute.
 const INTERPRETERS = new Set([
@@ -314,9 +312,11 @@ function packageScripts(body: string): string {
 }
 
 // Best effort — parsing arbitrary bash is undecidable; we tokenize simple
-// command segments. A HIT we then can't fully vet (unreadable, oversize, too
-// many) fails CLOSED: vetting a prefix or a subset is the silent-hole class
-// earlier reviews kept finding.
+// command segments. Every file found is read whole, however many or large
+// (no count or size limit). A HIT we then can't vet fails CLOSED: one that
+// can't be read blocks here, and scripts too big for the classifier model's
+// context fail the classifier call, which blocks too. Vetting a prefix or a
+// subset is the silent-hole class earlier reviews kept finding.
 export function scanCommand(command: string, cwd: string): Scan {
   const seen = new Set<string>();
   const found: (Want & { size: number })[] = [];
@@ -336,14 +336,8 @@ export function scanCommand(command: string, cwd: string): Scan {
       found.push({ ...w, size: st.size });
     }
   }
-  if (found.length > MAX_FILES) {
-    return { files: [], block: `command runs ${found.length} local files — too many to vet safely` };
-  }
   const files: VettedFile[] = [];
   for (const f of found) {
-    if (f.size > MAX_BYTES) {
-      return { files: [], block: `${f.kind} ${f.path} is ${f.size} bytes — too large to vet (cap ${MAX_BYTES})` };
-    }
     try {
       const raw = readFileSync(f.path, "utf8");
       files.push({ path: f.path, kind: f.kind, body: f.kind === "package.json scripts" ? packageScripts(raw) : raw });

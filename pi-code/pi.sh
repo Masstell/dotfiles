@@ -80,20 +80,21 @@ read_env() {
             # shellcheck disable=SC1090
             [[ -f "$f" ]] && { set -a; source "$f"; set +a; }
         done
-        printf 'PI_ARBITER_KEY=%s\nBRAVE_API_KEY=%s\nPI_ARBITER_URL=%s\nPI_CLAUDE_MEMORY=%s\nPI_MEMORY_CONFIRM=%s\nPI_TZ=%s\n' \
+        printf 'PI_ARBITER_KEY=%s\nBRAVE_API_KEY=%s\nPI_ARBITER_URL=%s\nPI_CLAUDE_MEMORY=%s\nPI_MEMORY_CONFIRM=%s\nPI_TZ=%s\nPI_MAX_OUTPUT_TOKENS=%s\n' \
             "${PI_ARBITER_KEY:-${OPENCODE_ARBITER_KEY:-${LLAMA_API_KEY:-}}}" \
             "${BRAVE_API_KEY:-}" \
             "${PI_ARBITER_URL:-${OPENCODE_LLM_URL:-${LLAMA_URL:-}}}" \
             "${PI_CLAUDE_MEMORY:-}" \
             "${PI_MEMORY_CONFIRM:-}" \
-            "${PI_TZ:-}"
+            "${PI_TZ:-}" \
+            "${PI_MAX_OUTPUT_TOKENS:-}"
     )
 }
 _env="$(read_env)"
 KEYS="$(grep -E '^(PI_ARBITER_KEY|BRAVE_API_KEY)=' <<<"$_env")"
 _url="$(sed -n 's/^PI_ARBITER_URL=//p' <<<"$_env")"
 [[ -n "$_url" && -z "${PI_ARBITER_URL:-}" ]] && export PI_ARBITER_URL="$_url"
-for _v in PI_CLAUDE_MEMORY PI_MEMORY_CONFIRM PI_TZ; do
+for _v in PI_CLAUDE_MEMORY PI_MEMORY_CONFIRM PI_TZ PI_MAX_OUTPUT_TOKENS; do
     _cm="$(sed -n "s/^${_v}=//p" <<<"$_env")"
     [[ -n "$_cm" && -z "${!_v:-}" ]] && export "$_v=$_cm"
 done
@@ -307,9 +308,9 @@ else
     args+=(--ro-bind "$MEMORY_DIR" "$MEMORY_DIR")
 fi
 
-# Undo (extensions/undo.ts): before each prompt, the project's files are
-# snapshotted into a git store of their own under ~/.local/state/pi-undo, never
-# the project's .git. Only a writable project session has one.
+# Undo (extensions/undo.ts): before pi's edit/write tools change a file, its
+# old content is kept in a folder of their own under ~/.local/state/pi-undo,
+# never the project's .git. Only a writable project session has one.
 # Print mode (-p: scripts, the bench) has no /undo, so it gets no store.
 UNDO_DIR=""
 _print=0; for _a in "$@"; do [[ "$_a" == -p || "$_a" == --print ]] && _print=1; done
@@ -389,7 +390,7 @@ args+=(--clearenv)
 for v in HOME USER LOGNAME SHELL PATH LANG LANGUAGE LC_ALL LC_CTYPE TERM \
          COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION TMUX TMUX_PANE EDITOR \
          VISUAL TZ DOCKER_HOST NO_COLOR PI_CODING_AGENT_DIR PI_LOCAL_READONLY PI_LOCAL_POLICY \
-         PI_ADVISOR_SWAP_COOLDOWN_S PI_CLASSIFIER_DEADLINE_MS PI_ARBITER_URL \
+         PI_CLASSIFIER_DEADLINE_MS PI_ARBITER_URL PI_MAX_OUTPUT_TOKENS \
          PI_ARBITER_CTX PI_CLAUDE_MEMORY PI_MEMORY_CONFIRM PI_LINT PI_SUBAGENT_MAX \
          PI_SUBAGENT_TIMEOUT_S PI_TZ PI_ROUTINE; do
     [[ -n "${!v:-}" ]] && args+=(--setenv "$v" "${!v}")

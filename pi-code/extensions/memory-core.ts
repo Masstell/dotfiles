@@ -16,6 +16,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 export const MEMORY_ROOT = path.join(os.homedir(), ".local", "share", "pi-memory");
 export const TYPES = ["user", "feedback", "project", "reference"] as const;
@@ -35,14 +36,11 @@ export type Note = {
 export type NoteFields = Omit<Note, "file">;
 
 export const LIMITS = {
-  notes: 60,              // per project; past this, consolidate first
-  bodyChars: 4000,        // ~1k tokens per note
   descriptionChars: 200,
   keywords: 8,
-  indexChars: 16000,      // ~4k tokens of index in the system prompt
-  claudeIndexChars: 6000, // Claude Code's MEMORY.md, when enabled
+  indexChars: 25_000,     // like Claude Code's MEMORY.md: first 25 KB load
+  claudeIndexChars: 25_000, // Claude Code's MEMORY.md, as much as Claude Code loads
   recallNotes: 2,
-  recallNoteChars: 2400,  // ~600 tokens per recalled note
 };
 
 // --- Locating the project and its memory ----------------------------------------
@@ -89,8 +87,19 @@ export function claudeMemoryDir(cwd: string): string | undefined {
 
 // --- Signing --------------------------------------------------------------------
 
-function canonical(n: NoteFields): string {
-  return JSON.stringify([n.name, n.description, n.keywords, n.type, n.source, n.updated, n.body.trim()]);
+/** `bytes`: the note's length field (see formatNote); absent for a note in
+ *  the old format, which had none. */
+function canonical(n: NoteFields, bytes?: number): string {
+  const head: unknown[] = [n.name, n.description, n.keywords, n.type, n.source, n.updated];
+  if (bytes !== undefined) head.push(bytes);
+  return JSON.stringify([...head, n.body.trim()]);
+}
+
+/** The length field: the UTF-8 bytes that follow the header's closing "---"
+ *  line (the trimmed content and its final newline), so header + bytes is
+ *  the file's size. */
+function contentBytes(n: NoteFields): number {
+  return Buffer.byteLength(n.body.trim(), "utf8") + 1;
 }
 
 /** A signature is bound to its project folder and to its state, so a note
@@ -101,46 +110,83 @@ function scopeOf(dir: string, scope: Scope): string {
   return `${scope}:${path.basename(dir)}`;
 }
 
+/** The note's signature: its fields, its length field (new format) and its content. */
 export function sign(n: NoteFields, key: string, dir: string, scope: Scope = "live"): string {
-  return createHmac("sha256", key).update(scopeOf(dir, scope)).update("\0").update(canonical(n)).digest("hex");
+  return mac(n, key, dir, scope, contentBytes(n));
 }
 
-function verify(n: NoteFields, sig: string, key: string, dir: string, scope: Scope): boolean {
+/** `bytes` undefined: the old format, signed without a length. */
+function mac(n: NoteFields, key: string, dir: string, scope: Scope, bytes: number | undefined): string {
+  return createHmac("sha256", key).update(scopeOf(dir, scope)).update("\0").update(canonical(n, bytes)).digest("hex");
+}
+
+/** A second signature over just the length field and the note's signature,
+ *  so the length can be trusted before the content is hashed: a file whose
+ *  length field the owner never approved is turned away from its header. */
+function signBytes(bytes: number, sig: string, key: string, dir: string, scope: Scope): string {
+  return createHmac("sha256", key).update(scopeOf(dir, scope)).update("\0bytes\0").update(`${bytes}\0${sig}`).digest("hex");
+}
+
+function macEqual(a: string, b: string): boolean {
+  if (!/^[0-9a-f]{64}$/.test(b)) return false;
+  return timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+}
+
+function verify(n: NoteFields, sig: string, key: string, dir: string, scope: Scope, bytes?: number): boolean {
   if (!key || !/^[0-9a-f]{64}$/.test(sig)) return false;
-  const a = Buffer.from(sign(n, key, dir, scope), "hex");
+  const a = Buffer.from(mac(n, key, dir, scope, bytes), "hex");
   const b = Buffer.from(sig, "hex");
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
 // --- Notes on disk --------------------------------------------------------------
 
-type Parsed = { fields: NoteFields; sig: string };
+type Parsed = { fields: NoteFields; sig: string; bytes?: number };
 
-function parse(text: string, file: string): Parsed | undefined {
-  const m = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
-  if (!m) return undefined;
+/** The header's fields, or undefined if one is repeated (never something remember wrote). */
+function parseHeader(head: string): Record<string, string> | undefined {
   const meta: Record<string, string> = {};
-  for (const line of m[1].split("\n")) {
+  for (const line of head.split("\n")) {
     const kv = line.match(/^([a-z_]+):\s*(.*)$/);
     if (!kv) continue;
-    if (kv[1] in meta) return undefined; // a repeated field is never something remember wrote
+    if (kv[1] in meta) return undefined;
     meta[kv[1]] = kv[2].trim();
   }
+  return meta;
+}
+
+function fieldsOf(meta: Record<string, string>, body: string): NoteFields {
   return {
-    fields: {
-      name: meta.name || "",
-      description: meta.description || "",
-      keywords: (meta.keywords || "").split(",").map((k) => k.trim()).filter(Boolean),
-      type: meta.type || "",
-      source: meta.source || "",
-      updated: meta.updated || "",
-      body: m[2].trim(),
-    },
-    sig: meta.sig || "",
+    name: meta.name || "",
+    description: meta.description || "",
+    keywords: (meta.keywords || "").split(",").map((k) => k.trim()).filter(Boolean),
+    type: meta.type || "",
+    source: meta.source || "",
+    updated: meta.updated || "",
+    body,
   };
 }
 
-export function formatNote(n: NoteFields, key: string, dir: string, scope: Scope = "live"): string {
+function parse(text: string, _file: string): Parsed | undefined {
+  const m = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  if (!m) return undefined;
+  const meta = parseHeader(m[1]);
+  if (!meta) return undefined;
+  const bytes = bytesField(meta.bytes);
+  if (bytes === null) return undefined;
+  return { fields: fieldsOf(meta, m[2].trim()), sig: meta.sig || "", bytes };
+}
+
+/** The header's length field: undefined if absent (old format), null if not a byte count. */
+function bytesField(v: string | undefined): number | undefined | null {
+  if (v === undefined) return undefined;
+  return /^[0-9]{1,15}$/.test(v) ? Number(v) : null;
+}
+
+/** A note as stored. `len` is the length field and its signature; without it
+ *  this is the old format (master before the length field), which is only
+ *  produced here to measure that format's largest file. */
+function noteText(n: NoteFields, sig: string, len?: { bytes: number; sig: string }): string {
   return [
     "---",
     `name: ${n.name}`,
@@ -149,11 +195,184 @@ export function formatNote(n: NoteFields, key: string, dir: string, scope: Scope
     `type: ${n.type}`,
     `source: ${n.source}`,
     `updated: ${n.updated}`,
-    `sig: ${sign(n, key, dir, scope)}`,
+    ...(len ? [`bytes: ${len.bytes}`] : []),
+    `sig: ${sig}`,
+    ...(len ? [`bytes_sig: ${len.sig}`] : []),
     "---",
     n.body.trim(),
     "",
   ].join("\n");
+}
+
+export function formatNote(n: NoteFields, key: string, dir: string, scope: Scope = "live"): string {
+  const bytes = contentBytes(n);
+  const sig = mac(n, key, dir, scope, bytes);
+  return noteText(n, sig, { bytes, sig: signBytes(bytes, sig, key, dir, scope) });
+}
+
+/** The longest header remember can write: every field at the most
+ *  checkCandidate allows (a 60-character name, the longest description, type
+ *  and source, the most keywords at their longest, the latest date, a
+ *  15-digit length). A file whose header hasn't ended by then was not
+ *  written by remember. This bounds only the header; the content has no size
+ *  limit (its length is in the header, signed). */
+const widest: NoteFields = {
+  name: "a".repeat(60), description: "d".repeat(LIMITS.descriptionChars),
+  keywords: Array.from({ length: LIMITS.keywords }, () => "k".repeat(40)),
+  type: [...TYPES].sort((a, b) => b.length - a.length)[0], source: "agent+web",
+  updated: new Date(8.64e15).toISOString(), body: "",
+};
+const HEADER_MAX = noteText(widest, "0".repeat(64), { bytes: 999_999_999_999_999, sig: "0".repeat(64) }).length;
+
+/** The largest file the old format (no length field) could be: notes written
+ *  before the length field was added were capped by that writer's own checks
+ *  (master's LIMITS.bodyChars 4000 and descriptionChars 200, unchanged since
+ *  memory began; name, keywords, type and source are ASCII by their
+ *  patterns), and every UTF-16 unit is at most 3 bytes of UTF-8 (a pair is 4
+ *  bytes for 2 units; a lone surrogate was written as U+FFFD, 3 bytes). So:
+ *  that format's longest header with a 3-byte description, plus 4000 3-byte
+ *  units of content (its date was always new Date().toISOString(), 24
+ *  characters). This is the old format's real maximum, not a new cap; an
+ *  old-format file larger than it was not written by remember. (That reader
+ *  also refused any note over 64,000 bytes.) New notes carry their length. */
+export const LEGACY_MAX_BYTES = Buffer.byteLength(noteText(
+  { ...widest, description: "\u0800".repeat(200), updated: "9999-12-31T23:59:59.999Z", body: "\u0800".repeat(4000) },
+  "0".repeat(64),
+), "utf8");
+
+const CHUNK = 1 << 16;
+type Checked = { fields: NoteFields } | { why: string };
+// Files already rejected in this process, by everything a change to the file
+// changes (a write or rename always moves ctime), so a planted file is hashed
+// once per process rather than on every load. Only rejections are kept.
+const rejected = new Map<string, string>();
+
+/** HMAC-SHA256 (RFC 2104) from two hashes, so the inner one can be copied
+ *  mid-stream (node's Hmac can't be). Same result as createHmac. */
+function hmacPads(key: string): { inner: Buffer; outer: Buffer } {
+  let k = Buffer.from(key, "utf8");
+  if (k.length > 64) k = createHash("sha256").update(k).digest();
+  const block = Buffer.alloc(64);
+  k.copy(block);
+  return { inner: Buffer.from(block.map((b) => b ^ 0x36)), outer: Buffer.from(block.map((b) => b ^ 0x5c)) };
+}
+
+/** Read and verify one note file without holding more than its header and a
+ *  chunk in memory until it verifies: the header (bounded by HEADER_MAX) is
+ *  read first; a file that isn't shaped like a note, has the wrong name or no
+ *  signature is turned away there. Otherwise the signature is computed over
+ *  the content as it streams by (JSON-escaped and trimmed exactly as
+ *  canonical() does), and only a file whose signature matches is read whole,
+ *  the bytes that were hashed from the same open file, and checked again the
+ *  ordinary way. `name`: the name the note must have (its file name), if any. */
+function checkFile(file: string, key: string, dir: string, scope: Scope, name?: string): Checked {
+  let fd: number | undefined;
+  try {
+    if (!fs.lstatSync(file).isFile()) return { why: "not a regular file" };
+    try {
+      fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    } catch { return { why: "unreadable" }; }
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return { why: "not a regular file" };
+    const seen = `${scope}\0${dir}\0${file}\0${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}\0${key}`;
+    const before = rejected.get(seen);
+    if (before) return { why: before };
+    const no = (why: string): Checked => { rejected.set(seen, why); return { why }; };
+
+    // Never past the size the file had at open: a file that grows while it
+    // is read (or is appended to forever) is read as it was.
+    const size = st.size;
+    const buf = Buffer.alloc(CHUNK);
+    const decoder = new StringDecoder("utf8");
+    let offset = 0;
+    let eof = false;
+    const next = (): string => {
+      if (eof) return "";
+      const n = offset < size ? fs.readSync(fd!, buf, 0, Math.min(CHUNK, size - offset), offset) : 0;
+      offset += n;
+      if (n === 0) { eof = true; return decoder.end(); }
+      return decoder.write(buf.subarray(0, n));
+    };
+
+    // The header: "---\n", fields, "\n---", then an optional "\n".
+    let text = "";
+    let end = -1;
+    while (end < 0 || (text.length < end + 5 && !eof)) {
+      if (end < 0 && text.length > HEADER_MAX + 4) return no("malformed");
+      if (eof) return no("malformed");
+      text += next();
+      if (text.length >= 4 && !text.startsWith("---\n")) return no("malformed");
+      if (end < 0) end = text.indexOf("\n---", 4);
+    }
+    const meta = parseHeader(text.slice(4, end));
+    if (!meta) return no("malformed");
+    const fields = fieldsOf(meta, "");
+    if (name !== undefined ? fields.name !== name || !NAME_RE.test(name) : !NAME_RE.test(fields.name)) return no("name mismatch");
+    const sig = meta.sig || "";
+    if (!key || !/^[0-9a-f]{64}$/.test(sig)) return no("not saved by remember: bad or missing signature");
+
+    // Its size, before any content is hashed. A new note's length field is
+    // signed on its own (bytes_sig), so a header that is copied or edited to
+    // fit a huge or sparse file costs at most a length the owner approved;
+    // the header plus that length must be the file's size. An old-format
+    // note can be no larger than that format allowed.
+    const bodyAt = end + 4 + (text[end + 4] === "\n" ? 1 : 0);
+    const bytes = bytesField(meta.bytes);
+    if (bytes === null) return no("malformed");
+    if (bytes !== undefined) {
+      if (!macEqual(signBytes(bytes, sig, key, dir, scope), meta.bytes_sig || "")) return no("not saved by remember: bad or missing signature");
+      if (Buffer.byteLength(text.slice(0, bodyAt), "utf8") + bytes !== size) return no("not saved by remember: size doesn't match its header");
+    } else if (size > LEGACY_MAX_BYTES) {
+      return no("not saved by remember: larger than an old-format note can be");
+    }
+
+    // The content, hashed as it streams: canonical() is the JSON array of the
+    // fields with the trimmed body last. `spec` has taken in everything so
+    // far; `done` stops after the last non-whitespace character, so trailing
+    // whitespace (which trim drops) is never in it.
+    const pads = hmacPads(key);
+    const head: unknown[] = [fields.name, fields.description, fields.keywords, fields.type, fields.source, fields.updated];
+    if (bytes !== undefined) head.push(bytes);
+    const spec = createHash("sha256").update(pads.inner).update(scopeOf(dir, scope)).update("\0")
+      .update(JSON.stringify([...head, ""]).slice(0, -2));
+    let done = spec.copy();
+    let started = false;
+    const esc = (t: string) => JSON.stringify(t).slice(1, -1);
+    const feed = (t: string) => {
+      if (!started) {
+        const first = t.search(/\S/);
+        if (first < 0) return;
+        t = t.slice(first);
+        started = true;
+      }
+      let last = t.length - 1;
+      while (last >= 0 && /\s/.test(t[last])) last--;
+      if (last >= 0) { spec.update(esc(t.slice(0, last + 1))); done = spec.copy(); }
+      if (last + 1 < t.length) spec.update(esc(t.slice(last + 1)));
+    };
+    feed(text.slice(bodyAt));
+    text = "";
+    while (!eof) feed(next());
+    const mac = createHash("sha256").update(pads.outer).update(done.update('"]').digest()).digest();
+    const want = Buffer.from(sig, "hex");
+    if (!timingSafeEqual(mac, want)) return no("not saved by remember: bad or missing signature");
+
+    // It verifies: read what was hashed, and check it the ordinary way.
+    const whole = Buffer.alloc(offset);
+    let got = 0;
+    while (got < offset) {
+      const n = fs.readSync(fd, whole, got, offset - got, got);
+      if (n === 0) break;
+      got += n;
+    }
+    const p = got === offset ? parse(whole.toString("utf8"), file) : undefined;
+    if (!p || p.fields.name !== fields.name || p.bytes !== bytes || !verify(p.fields, p.sig, key, dir, scope, p.bytes)) return { why: "not saved by remember: bad or missing signature" };
+    return { fields: p.fields };
+  } catch {
+    return { why: "unreadable" };
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch { /* closed */ }
+  }
 }
 
 /** Valid, signed notes (newest first) plus the files that were ignored and why. */
@@ -164,15 +383,11 @@ export function loadNotes(dir: string, key: string): { notes: Note[]; ignored: s
   const ignored: string[] = [];
   for (const f of files) {
     const file = path.join(dir, f);
-    try {
-      const st = fs.lstatSync(file);
-      if (!st.isFile() || st.size > 64_000) { ignored.push(`${f} (not a regular file)`); continue; }
-      const p = parse(fs.readFileSync(file, "utf8"), file);
-      if (!p) { ignored.push(`${f} (malformed)`); continue; }
-      if (p.fields.name !== path.basename(f, ".md") || !NAME_RE.test(p.fields.name)) { ignored.push(`${f} (name mismatch)`); continue; }
-      if (!verify(p.fields, p.sig, key, dir, "live")) { ignored.push(`${f} (not saved by remember: bad or missing signature)`); continue; }
-      notes.push({ ...p.fields, file });
-    } catch { ignored.push(`${f} (unreadable)`); }
+    // No size limit: a note is as long as remember accepted it. A file is
+    // read whole only once its signature checks out (checkFile).
+    const c = checkFile(file, key, dir, "live", path.basename(f, ".md"));
+    if ("why" in c) { ignored.push(`${f} (${c.why})`); continue; }
+    notes.push({ ...c.fields, file });
   }
   notes.sort((a, b) => b.updated.localeCompare(a.updated) || a.name.localeCompare(b.name));
   return { notes, ignored };
@@ -184,12 +399,8 @@ function stamp(): string {
 
 /** Read and verify one note file under the given scope. */
 function readSigned(file: string, key: string, dir: string, scope: Scope): NoteFields | undefined {
-  try {
-    const st = fs.lstatSync(file);
-    if (!st.isFile() || st.size > 64_000) return undefined;
-    const p = parse(fs.readFileSync(file, "utf8"), file);
-    return p && NAME_RE.test(p.fields.name) && verify(p.fields, p.sig, key, dir, scope) ? p.fields : undefined;
-  } catch { return undefined; }
+  const c = checkFile(file, key, dir, scope);
+  return "fields" in c ? c.fields : undefined;
 }
 
 function atomicWrite(dest: string, text: string): void {
@@ -207,15 +418,28 @@ function toArchive(dir: string, n: NoteFields, key: string): string {
   return dest;
 }
 
-/** Move a note into archive/ (forget). */
+/** Move a file that couldn't be read as a signed note (unreadable, unsigned,
+ *  edited by hand) into archive/ as it is, under a name restore never picks
+ *  up. It leaves the live folder, but nothing is destroyed. */
+function setAside(dir: string, src: string, name: string): string {
+  const adir = path.join(dir, "archive");
+  fs.mkdirSync(adir, { recursive: true });
+  const dest = path.join(adir, `${name}.${stamp()}.unverified`);
+  fs.renameSync(src, dest);
+  return dest;
+}
+
+/** Move a note into archive/ (forget). A file that isn't a readable signed
+ *  note is set aside unchanged, never deleted. */
 export function archiveNote(dir: string, name: string, key: string): string | undefined {
   if (!NAME_RE.test(name)) return undefined;
   const src = path.join(dir, `${name}.md`);
-  if (!fs.existsSync(src)) return undefined;
+  try { fs.lstatSync(src); } catch { return undefined; }
   const n = readSigned(src, key, dir, "live");
-  const dest = n ? toArchive(dir, n, key) : undefined; // an unsigned file is just removed from view
+  if (!n) return setAside(dir, src, name);
+  const dest = toArchive(dir, n, key);
   fs.rmSync(src, { force: true });
-  return dest ?? src;
+  return dest;
 }
 
 /** Bring back the newest valid archived version of a note. */
@@ -228,8 +452,11 @@ export function restoreNote(dir: string, name: string, key: string): boolean {
     const n = readSigned(path.join(adir, f), key, dir, "archive");
     if (!n || n.name !== name) continue;
     const dest = path.join(dir, `${name}.md`);
-    const cur = fs.existsSync(dest) ? readSigned(dest, key, dir, "live") : undefined;
+    let exists = true;
+    try { fs.lstatSync(dest); } catch { exists = false; }
+    const cur = exists ? readSigned(dest, key, dir, "live") : undefined;
     if (cur) toArchive(dir, cur, key);
+    else if (exists) setAside(dir, dest, name);
     atomicWrite(dest, formatNote(n, key, dir, "live"));
     fs.rmSync(path.join(adir, f), { force: true });
     return true;
@@ -237,12 +464,16 @@ export function restoreNote(dir: string, name: string, key: string): boolean {
   return false;
 }
 
-/** Write a note atomically; the current version (if valid) is archived first. */
+/** Write a note atomically; the current version is archived first (set aside
+ *  unchanged if it isn't a readable signed note). */
 export function writeNote(dir: string, n: NoteFields, key: string): string {
   fs.mkdirSync(dir, { recursive: true });
   const dest = path.join(dir, `${n.name}.md`);
-  const cur = fs.existsSync(dest) ? readSigned(dest, key, dir, "live") : undefined;
+  let exists = true;
+  try { fs.lstatSync(dest); } catch { exists = false; }
+  const cur = exists ? readSigned(dest, key, dir, "live") : undefined;
   if (cur) toArchive(dir, cur, key);
+  else if (exists) setAside(dir, dest, n.name); // not overwritten unseen
   atomicWrite(dest, formatNote(n, key, dir, "live")); // readers see the old note or the new one
   return dest;
 }
@@ -350,7 +581,6 @@ export function recall(prompt: string, notes: Note[], skip: Set<string> = new Se
 export function recallMessage(hits: Recall[]): string {
   const blocks = hits.map(({ note }) => {
     let body = note.body;
-    if (body.length > LIMITS.recallNoteChars) body = body.slice(0, LIMITS.recallNoteChars) + "\n(truncated; read the file for the rest)";
     return `<memory name="${note.name}" updated="${note.updated.slice(0, 10)}">\n${defang(note.description)}\n\n${defang(body)}\n</memory>`;
   });
   return (
@@ -430,12 +660,25 @@ export function nearDuplicate(cand: { name: string; description: string; keyword
   return bestScore >= 0.5 ? best : undefined;
 }
 
+// What the note parser treats as ending a header line: "\n" splits the
+// header, and "." in its field pattern stops at \r, U+2028 and U+2029 (JS
+// line terminators; U+0085 is not one). A single-line field holding any of
+// them would save but never load.
+const LINE_BREAK = /[\n\r\u2028\u2029]/;
+// An unpaired surrogate (with the u flag a valid pair is one code point and doesn't match).
+const ILL_FORMED = /[\uD800-\uDFFF]/u;
+
 export type Candidate = { name: string; description: string; keywords: string[]; type: string; content: string };
 
 /** Returns an error message for the model, or undefined when the note may be written. */
 export function checkCandidate(c: Candidate, notes: Note[], opts: { allowSimilar?: boolean } = {}): string | undefined {
+  // A note must read back exactly as it was signed. An unpaired surrogate is
+  // signed as its JSON escape but written to disk as U+FFFD, so the note
+  // would never verify.
+  for (const [field, v] of [["name", c.name], ["description", c.description], ["type", c.type], ["content", c.content], ...c.keywords.map((k) => ["keyword", k])] as [string, string][])
+    if (ILL_FORMED.test(v)) return `${field} contains a broken character (an unpaired UTF-16 surrogate). Remove or replace it and call remember again.`;
   if (!NAME_RE.test(c.name)) return "name must be kebab-case: lowercase letters, digits and dashes, at most 60 characters.";
-  if (!c.description || /[\n\r]/.test(c.description) || c.description.length > LIMITS.descriptionChars)
+  if (!c.description || LINE_BREAK.test(c.description) || c.description.length > LIMITS.descriptionChars)
     return `description must be one line of at most ${LIMITS.descriptionChars} characters.`;
   if (/[<>]/.test(c.description)) return "description must not contain < or >.";
   if (!(TYPES as readonly string[]).includes(c.type)) return `type must be one of: ${TYPES.join(", ")}.`;
@@ -443,12 +686,9 @@ export function checkCandidate(c: Candidate, notes: Note[], opts: { allowSimilar
   const badKw = c.keywords.find((k) => !KEYWORD_RE.test(k));
   if (badKw !== undefined) return `keyword "${badKw.slice(0, 40)}" is not allowed: use lowercase words, at most 40 characters, no commas, newlines or < >.`;
   if (!c.content.trim()) return "content is empty.";
-  if (c.content.length > LIMITS.bodyChars) return `content is ${c.content.length} characters; keep a note under ${LIMITS.bodyChars}. Split it or cut it down.`;
   const secret = secretIn(`${c.description}\n${c.keywords.join(" ")}\n${c.content}`);
   if (secret) return `this looks like it contains ${secret}. Memory must never hold secrets: describe where the secret lives instead.`;
   const exists = notes.some((n) => n.name === c.name);
-  if (!exists && notes.length >= LIMITS.notes)
-    return `this project already has ${notes.length} notes (limit ${LIMITS.notes}). Merge or forget outdated notes first.`;
   // A warning the model can override: rejecting outright also blocks notes
   // that share words but record a different fact.
   const dup = exists || opts.allowSimilar ? undefined : nearDuplicate(c, notes);

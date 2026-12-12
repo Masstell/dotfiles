@@ -6,7 +6,7 @@
 //     quitting, /new or /resume); use a routine for anything that must outlast it
 //   - a job fires only while pi is idle, as a new message in this session
 //   - recurring jobs run a fixed per-job delay late (up to half their period,
-//     max 30 min) so many jobs don't land at once, and expire after 7 days
+//     max 30 min) so many jobs don't land at once, and expire after 30 days
 //     (they fire one final time, then are deleted)
 //   - schedule_wakeup: 60 s to 1 h, one pending wake-up at a time
 // Interactive sessions only: in print mode nothing would be left to fire.
@@ -16,9 +16,9 @@ import { Type } from "typebox";
 import { describeNext, nextRun, parseCron, wallClock } from "./cron.ts";
 import { defaultTimeZone } from "./routines-core.ts";
 
-const MAX_JOBS = 20;
+const MAX_JOBS = 50;             // Claude Code's per-session limit
 const TICK_MS = 5_000;
-const WEEK_MS = 7 * 24 * 3600_000;
+const EXPIRE_MS = 30 * 24 * 3600_000; // Claude Code: recurring tasks expire after 30 days
 const MAX_LATE_MS = 30 * 60_000;
 const EARLY_MS = 90_000;
 
@@ -101,7 +101,7 @@ export function tick(pi: any) {
   }
   const head = due.kind === "wakeup"
     ? `[Scheduled wake-up ${due.id}${due.reason ? `: ${due.reason}` : ""}]`
-    : `[Scheduled job ${due.id}, cron "${due.cron}"${last ? " — final run: recurring jobs expire after 7 days; schedule it again if still needed" : ""}]`;
+    : `[Scheduled job ${due.id}, cron "${due.cron}"${last ? " — final run: recurring jobs expire after 30 days; schedule it again if still needed" : ""}]`;
   try { pi.sendUserMessage(`${head}\n${due.prompt}`); } catch { /* session gone */ }
   setStatus();
 }
@@ -143,13 +143,13 @@ export default function registerSchedule(pi: any) {
       "or once (\"at 2:30 pm, check the deploy\"). Standard 5-field cron (minute hour day-of-month month day-of-week), " +
       `read in the owner's time zone (${defaultTimeZone()}). The prompt is sent as a new message when the time comes, ` +
       "only while the session is idle. Recurring jobs run up to half their period late (max 30 min) and expire after " +
-      "7 days. Jobs end when this session ends; for something that must keep running on its own, use routine_create.",
+      "30 days. Jobs end when this session ends; for something that must keep running on its own, use routine_create.",
     promptSnippet: "Schedule a prompt in this session (cron, recurring or once)",
     promptGuidelines: [
       "Use cron_create when the user asks to check or do something repeatedly or at a time during this session.",
       "Avoid minute 0 and 30 unless the user names that exact time: for 'hourly' use e.g. '7 * * * *', for 'around 9' '57 8 * * *'.",
       "For a one-shot, pin minute, hour, day and month and set recurring: false.",
-      "Tell the user the next run time cron_create returns, and about the 7-day limit for recurring jobs.",
+      "Tell the user the next run time cron_create returns, and about the 30-day limit for recurring jobs.",
     ],
     parameters: Type.Object({
       cron: Type.String({ description: "5-field cron in the owner's time zone, e.g. '*/5 * * * *'" }),
@@ -169,11 +169,11 @@ export default function registerSchedule(pi: any) {
       try { due = nextDue(id, String(p.cron), tz, recurring, Date.now()); } catch (e: any) { return text(`Bad cron: ${e.message}`, true); }
       if (due === undefined) return text("That cron expression never fires.", true);
       const now = Date.now();
-      state.jobs.set(id, { id, kind: "cron", cron: parseCron(String(p.cron)).source, tz, prompt, recurring, created: now, expires: recurring ? now + WEEK_MS : undefined, due });
+      state.jobs.set(id, { id, kind: "cron", cron: parseCron(String(p.cron)).source, tz, prompt, recurring, created: now, expires: recurring ? now + EXPIRE_MS : undefined, due });
       ensureTimer(pi);
       setStatus();
       return text(`Scheduled job ${id}. Next run: ${fmt(due, tz)}.` +
-        (recurring ? ` It repeats until deleted, and expires ${fmt(now + WEEK_MS, tz)}.` : " It runs once.") +
+        (recurring ? ` It repeats until deleted, and expires ${fmt(now + EXPIRE_MS, tz)}.` : " It runs once.") +
         " It runs only while this session is open and idle.");
     },
   });

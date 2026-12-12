@@ -1,4 +1,5 @@
-// Keys for the arbiter and Brave, and the memory, routine and folder-grant signing keys, read once at startup.
+// Keys for the arbiter and Brave, the memory, routine and folder-grant signing keys, and an
+// optional GitHub token, read once at startup.
 //
 // The sandbox launcher (pi.sh) hands them over on an inherited file descriptor
 // (PI_SECRETS_FD), not the environment: anything pi runs could read pi's
@@ -8,7 +9,7 @@
 
 import { closeSync, readFileSync } from "node:fs";
 
-export type Secrets = { arbiterKey: string; braveKey: string; memoryKey: string; routineKey: string; grantKey: string };
+export type Secrets = { arbiterKey: string; braveKey: string; memoryKey: string; routineKey: string; grantKey: string; ghToken: string };
 
 // Survive /reload: the descriptor is gone after the first read, so the parsed
 // keys live on globalThis rather than in this module's (re-evaluated) scope.
@@ -46,6 +47,9 @@ export function readSecrets(): Secrets {
     routineKey: vars.PI_ROUTINE_KEY || "",
     // Signs folder-access requests (folders.ts) that pi.sh acts on.
     grantKey: vars.PI_GRANT_KEY || "",
+    // GitHub token for gh and git push (github.ts), only when the owner set
+    // PI_GH_TOKEN. Unlike the keys above it is handed on to bash on purpose.
+    ghToken: vars.GH_TOKEN || "",
   };
   g[STASH] = secrets;
   return secrets;

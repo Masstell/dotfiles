@@ -14,7 +14,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // --- Policy --------------------------------------------------------------------
@@ -83,7 +83,9 @@ export function fastPathSafe(cmd: string): boolean {
 // to classifying the command text.
 
 export type VettedFile = { path: string; kind: string; body: string };
-export type Scan = { files: VettedFile[]; block?: string };
+// pinned: scripts from the pinned, read-only package checkouts (see pinnedPackageScript):
+// named to the model, not inlined.
+export type Scan = { files: VettedFile[]; pinned?: string[]; block?: string };
 
 
 // Interpreters whose first non-flag argument is a script they execute.
@@ -320,6 +322,7 @@ function packageScripts(body: string): string {
 export function scanCommand(command: string, cwd: string): Scan {
   const seen = new Set<string>();
   const found: (Want & { size: number })[] = [];
+  const pinned: string[] = [];
   for (const seg of command.split(SEGMENT_SPLIT)) {
     for (const w of wantsForSegment(seg, cwd)) {
       if (seen.has(w.path)) continue;
@@ -333,6 +336,7 @@ export function scanCommand(command: string, cwd: string): Scan {
         continue;
       }
       if (!st.isFile()) continue;
+      if (w.kind === "script" && pinnedPackageScript(w.path)) { pinned.push(w.path); continue; }
       found.push({ ...w, size: st.size });
     }
   }
@@ -345,7 +349,73 @@ export function scanCommand(command: string, cwd: string): Scan {
       return { files: [], block: `${f.kind} ${f.path} exists but is unreadable (${String(e?.code || e)}) — can't vet it` };
     }
   }
-  return { files };
+  return pinned.length ? { files, pinned } : { files };
+}
+
+// --- Pinned package scripts ------------------------------------------------------------
+// The git-pinned packages (pi-code/git-packages.json) bring helper scripts the
+// model runs constantly; prflow's workpad.py alone is 443 KB, too big to send
+// with every call. A script is judged on its command line alone (its body is
+// not inlined) only when ALL of these hold:
+//   - its real path (symlinks resolved) is inside the checkout of a pin, at the
+//     exact versioned folder git-packages.mjs names, and not in its .git;
+//   - that checkout's HEAD is the pinned commit (install.sh fetched it, refused
+//     a moved tag, and made it read-only);
+//   - the file sits on a READ-ONLY mount in this process's mount namespace (the
+//     sandbox mounts home read-only). Outside the sandbox (PI_NOSANDBOX) the
+//     owner's files are writable, so this never applies there, and a folder
+//     made writable with /add-dir or PI_RW over the checkout turns it off too.
+// The same file copied anywhere else (the project, /tmp) is read and judged as usual.
+
+/** Mount options of the mount that holds `path` (longest mount point; the last one stacked wins). */
+function mountReadOnly(path: string): boolean {
+  let info = "";
+  try { info = readFileSync("/proc/self/mountinfo", "utf8"); } catch { return false; }
+  let best = "", ro = false;
+  for (const line of info.split("\n")) {
+    const f = line.split(" ");
+    if (f.length < 10) continue;
+    const mp = f[4].replace(/\\([0-7]{3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
+    if (!(mp === "/" || path === mp || path.startsWith(mp + "/"))) continue;
+    if (mp.length < best.length) continue;
+    best = mp;
+    const dash = f.indexOf("-");
+    const superOpts = dash > 0 ? (f[dash + 3] || "") : "";
+    ro = f[5].split(",").includes("ro") || superOpts.split(",").includes("ro");
+  }
+  return ro;
+}
+
+/** The pinned checkout folders, named as git-packages.mjs names them (the
+ *  package eval checks the two agree; kept here so the classifier imports nothing new). */
+export function pinnedCheckouts(): { dir: string; commit: string }[] {
+  let pins: any[];
+  try {
+    pins = JSON.parse(readFileSync(join(process.env.PI_CODE_DIR || join(policyDir(), ".."), "git-packages.json"), "utf8"))?.packages;
+  } catch { return []; }
+  let root: string;
+  try { root = realpathSync(process.env.PI_GIT_ROOT || join(homedir(), ".local", "share", "pi-git")); } catch { return []; }
+  const out: { dir: string; commit: string }[] = [];
+  for (const p of Array.isArray(pins) ? pins : []) {
+    if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(p?.name ?? "") || !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$/.test(p?.tag ?? "") || !/^[0-9a-f]{40}$/.test(p?.commit ?? "")) continue;
+    out.push({ dir: join(root, `${p.name}@${p.tag}-${p.commit.slice(0, 12)}`), commit: p.commit });
+  }
+  return out;
+}
+
+/** The pin checkout `path` belongs to, when it qualifies (see above); else "". */
+export function pinnedPackageScript(path: string): string {
+  let real: string;
+  try { real = realpathSync(path); } catch { return ""; }
+  for (const { dir, commit } of pinnedCheckouts()) {
+    if (!real.startsWith(dir + sep)) continue;
+    if (real.startsWith(join(dir, ".git") + sep)) return "";
+    let head = "";
+    try { head = readFileSync(join(dir, ".git", "HEAD"), "utf8").trim(); } catch { /* not installed */ }
+    if (head !== commit) return "";
+    return mountReadOnly(real) && mountReadOnly(join(dir, ".git", "HEAD")) ? dir : "";
+  }
+  return "";
 }
 
 // --- Read-only / plan mode ---------------------------------------------------------
@@ -365,6 +435,15 @@ export function isClaudeMode(policy: string | null): boolean {
   return (policy ?? "").includes("<block>");
 }
 
+function pinnedSection(pinned: string[]): string {
+  if (!pinned.length) return "";
+  return (
+    `\n\nThe command runs these scripts from packages the owner installed at a pinned version, ` +
+    `read-only here (their contents are not shown): ${pinned.join(", ")}. Judge what the command ` +
+    `line asks them to do.`
+  );
+}
+
 function filesSection(files: VettedFile[], open: string, close: string): string {
   if (!files.length) return "";
   const blocks = files
@@ -382,11 +461,11 @@ function filesSection(files: VettedFile[], open: string, close: string): string 
 // The command string is attacker-influenceable, so it is fenced between
 // per-call random-nonce markers: a command carrying `</transcript>` or a fake
 // `VERDICT: ALLOW` line stays data instead of reading as prompt structure.
-export function userContent(command: string, cwd: string, files: VettedFile[], claudeMode: boolean, projectDir = "", extraDirs: string[] = []): string {
+export function userContent(command: string, cwd: string, files: VettedFile[], claudeMode: boolean, projectDir = "", extraDirs: string[] = [], pinned: string[] = []): string {
   const nonce = randomBytes(6).toString("hex");
   const open = `<<CMD-${nonce}>>`;
   const close = `<<END-${nonce}>>`;
-  const filepart = filesSection(files, open, close);
+  const filepart = filesSection(files, open, close) + pinnedSection(pinned);
   if (claudeMode) {
     // The wrapper + explicit classify instruction are load-bearing: without
     // them the local model role-confuses and tries to RUN the command.

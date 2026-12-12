@@ -236,6 +236,74 @@ for skill in "$DOTFILES_DIR"/skills/*; do
     ln -svfn "$skill" "$HOME/.config/opencode/skills/$skill_name"
 done
 
+# ---- pi git packages (pi-code/git-packages.json) ----------------------------------
+# Skill sets and plugins that live in git rather than npm (superpowers,
+# mattpocock/skills, prflow); the npm-published pi packages have their own block.
+# Each pin is fetched here, outside the sandbox, into
+# ~/.local/share/pi-git/<name>@<tag>-<commit12>: exactly the pinned commit, and
+# refused if the tag doesn't point at that commit. The folder is made read-only
+# (and is read-only inside the sandbox, like all of home). prflow, a Claude Code
+# plugin, gets a generated pi adapter next to it (<checkout>.pi). pi loads them
+# from ~/.pi/agent/settings.json as local paths, so pi itself never fetches
+# anything and starts fine without internet. Updating means changing the pin
+# file (Renovate proposes it); nothing moves on its own.
+pi_git_packages() {
+    local gen="$DOTFILES_DIR/pi-code/git-packages.mjs"
+    local root="${PI_GIT_ROOT:-$HOME/.local/share/pi-git}"
+    local list name repo tag commit dir tmp got remote keep=" "
+    if ! command -v node >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+        echo "pi git packages: node and git are needed — skipped"
+        return 0
+    fi
+    list="$(node "$gen" pins)" || { echo "pi git packages: pi-code/git-packages.json is invalid — skipped" >&2; return 0; }
+    mkdir -p "$root"
+    while IFS=$'\t' read -r name repo tag commit; do
+        [ -n "$name" ] || continue
+        dir="$root/$name@$tag-${commit:0:12}"
+        keep+="${dir##*/} ${dir##*/}.pi "
+        if [ "$(cat "$dir/.git/HEAD" 2>/dev/null)" = "$commit" ]; then
+            # Installed. Say so if upstream has moved the tag since (the pinned
+            # commit keeps loading; offline just skips the check).
+            remote="$(git ls-remote --tags "$repo" "refs/tags/$tag" "refs/tags/$tag^{}" 2>/dev/null | sort -k2 | tail -1 | cut -f1)"
+            [ -n "$remote" ] && [ "$remote" != "$commit" ] &&
+                echo "pi git packages: ⚠️  $name: tag $tag now points at $remote upstream; still loading the pinned $commit" >&2
+        else
+            if [ -e "$dir" ]; then chmod -R u+w "$dir"; rm -rf -- "$dir"; fi
+            tmp="$root/.fetch-$name-$$"
+            rm -rf -- "$tmp"
+            echo "pi git packages: fetching $name $tag ($commit)..."
+            if ! { git init -q "$tmp" &&
+                   git -C "$tmp" fetch -q --depth 1 --no-tags "$repo" "+refs/tags/$tag:refs/tags/$tag" &&
+                   got="$(git -C "$tmp" rev-parse --verify -q "refs/tags/$tag^{commit}")"; }; then
+                echo "pi git packages: could not fetch $name $tag — not loaded" >&2
+                rm -rf -- "$tmp"; continue
+            fi
+            if [ "$got" != "$commit" ]; then
+                echo "pi git packages: REFUSED $name — tag $tag is $got upstream, but the pin says $commit" >&2
+                rm -rf -- "$tmp"; continue
+            fi
+            if ! git -C "$tmp" -c advice.detachedHead=false checkout -q --detach "$commit" ||
+               [ "$(git -C "$tmp" rev-parse HEAD)" != "$commit" ]; then
+                echo "pi git packages: checkout of $name $commit failed — not loaded" >&2
+                rm -rf -- "$tmp"; continue
+            fi
+            chmod -R a-w "$tmp"
+            mv -- "$tmp" "$dir"
+        fi
+        PI_GIT_ROOT="$root" node "$gen" adapter "$name" || echo "pi git packages: adapter for $name failed" >&2
+    done <<<"$list"
+    # Only the pinned versions stay.
+    for dir in "$root"/*@*; do
+        [ -e "$dir" ] || continue
+        case "$keep" in *" ${dir##*/} "*) continue ;; esac
+        chmod -R u+w "$dir" && rm -rf -- "$dir"
+    done
+    mkdir -p ~/.pi/agent
+    PI_GIT_ROOT="$root" node "$gen" merge-settings ~/.pi/agent/settings.json ||
+        echo "pi git packages: could not update ~/.pi/agent/settings.json" >&2
+}
+[ -x "$PI_ROOT/current/bin/pi" ] && pi_git_packages
+
 fi   # ---- end launchers, pi, skills
 
 # Claude Code status line + global working prefs + declare-status helper + guard hook

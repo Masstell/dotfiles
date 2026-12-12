@@ -1,0 +1,5 @@
+# Keys whose signed commits make pi trust a project's own .pi resources
+# (extensions/project-trust.ts). ssh allowed_signers format (man ssh-keygen,
+# ALLOWED SIGNERS). Matt's signing key only (1Password, "PersonalKey"): never
+# the per-box agent-github keys, which agents sign with.
+matt@mswensen.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDu3SG7D5BtMC27kSSu4nhpaq9fNsZMF+LWnevhdAO8o PersonalKey

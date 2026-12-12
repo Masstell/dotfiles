@@ -15,7 +15,7 @@ pi-code/
 │   ├── index.ts               entry point; wires the modules below
 │   ├── secrets.ts             reads the keys pi.sh hands over on fd 3
 │   ├── arbiter.ts             arbiter client: Bearer auth, retry/backoff past its 600 s wait
-│   ├── arbiter-provider.ts    provider "arbiter", model "default"
+│   ├── arbiter-provider.ts    provider "arbiter", model "default"; live context window
 │   ├── classifier-core.ts     classifier decision logic (shared with the eval)
 │   ├── bash-classifier.ts     tool_call hook: gates bash, fails closed
 │   ├── advisor.ts             ask_advisor tool + /advisor command
@@ -62,6 +62,22 @@ installer (re-run by the 30-minute update timer whenever the repo changes):
 - sets `defaultProvider: arbiter`, `defaultModel: default`, and
   `httpIdleTimeoutMs ≥ 900000` in `~/.pi/agent/settings.json` (pi's default
   300 s abandons requests the arbiter would still serve).
+
+The context window follows the arbiter's catalog (`meta.n_ctx`) instead of
+being read once at launch. After every reply, pi looks up the model that
+actually served it and uses that model's window, so a default the operator
+swaps in mid-session is followed; if that model's size isn't known (not
+loaded, never seen), the window stays as it is. Before a reply
+there is only a guess: the catalog doesn't mark which loaded model is the
+default, so a model a swap key loaded looks the same as a new default. A guess
+may only raise the window, never lower it, because a window that's too small
+makes pi compact, which can't be undone, while one that's too big just costs
+one overflow that pi recovers from. So at launch pi takes the larger of the
+loaded model's window and the last confirmed one
+(`~/.pi/agent/sessions/.arbiter-ctx.json`); before each prompt a bigger
+loaded model raises it; and a smaller window only takes effect once a reply
+from that model confirms it. With nothing loaded and nothing confirmed yet it
+falls back to 32768. `PI_ARBITER_CTX=<tokens>` pins it and turns this off.
 
 Keys go in `~/.dotfiles/.env` (or `~/.config/pi-agent/env`):
 
@@ -415,6 +431,7 @@ cd eval
 ./memory-eval.sh           # project memory: recall, restraint, write checks (offline)
 ./workflow-eval.sh         # plan-mode allowlist, lint on real files, task list, undo (offline)
 ./routines-eval.sh         # cron, scheduling, routine signing, the runner end to end (offline)
+./context-eval.sh          # arbiter context window: catalog pick, live re-register, cache (offline)
 ```
 
 `workflow-eval.sh` also covers the task list and undo (a real restore,

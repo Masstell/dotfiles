@@ -86,12 +86,69 @@ export type VettedFile = { path: string; kind: string; body: string };
 export type Scan = { files: VettedFile[]; block?: string };
 
 
-// Interpreters whose first non-flag argument is a script they execute.
-const INTERPRETERS = new Set([
-  "python", "python2", "python3", "node", "nodejs", "ruby", "perl", "php",
-  "lua", "Rscript", "bash", "sh", "zsh", "ksh", "dash", "deno", "ts-node",
-  "tsx", "bun",
-]);
+// Interpreters whose first non-flag argument is a script they execute,
+// versioned names included (python3.12, pypy3, ruby3.3, perl5.36, lua5.4).
+const INTERPRETER = /^(python[0-9.]*|pypy[0-9.]*|node|nodejs|ruby[0-9.]*|perl[0-9.]*|php[0-9.]*|lua[0-9.]*|luajit|Rscript|bash|sh|zsh|ksh|mksh|dash|ash|fish|deno|ts-node|tsx|bun)$/;
+const SHELL = /^(bash|sh|zsh|ksh|mksh|dash|ash)$/;
+const STDIN_PATH = /^(\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)$/;
+export const isInterpreter = (base: string) => INTERPRETER.test(base);
+
+// Per interpreter: flags whose code is inline (`-c`, `-e`), flags whose value
+// names the program (`-m mod`, `php -f x`), and flags that take a value that
+// is NOT the program (`python3 -W ignore`, `sh -o pipefail`, `node -r x`).
+type FlagSpec = { inline: string[]; program: string[]; value: string[] };
+const FLAG_SPECS: [RegExp, FlagSpec][] = [
+  [/^(python|pypy)/, { inline: ["-c"], program: ["-m"], value: ["-W", "-X", "-Q", "--check-hash-based-pycs"] }],
+  [/^(node|nodejs|ts-node|tsx|bun|deno)$/, {
+    inline: ["-e", "--eval", "-p", "--print"], program: [],
+    value: ["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--title", "--input-type", "--env-file", "-P", "--project"],
+  }],
+  [/^perl/, { inline: ["-e", "-E"], program: [], value: [] }],
+  [/^ruby/, { inline: ["-e"], program: [], value: ["-r", "-I", "-C", "-E", "--encoding"] }],
+  [/^php/, { inline: ["-r", "-B", "-R", "-E"], program: ["-f"], value: ["-d", "-c", "-z"] }],
+  [/^(lua|luajit)/, { inline: ["-e"], program: [], value: ["-l"] }],
+  [/^Rscript$/, { inline: ["-e"], program: [], value: [] }],
+  [/^fish$/, { inline: ["-c", "--command"], program: [], value: ["-C", "--init-command", "-d", "--debug"] }],
+  [SHELL, { inline: ["-c"], program: [], value: ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"] }],
+];
+const NO_FLAGS: FlagSpec = { inline: [], program: [], value: [] };
+function flagSpec(base: string): FlagSpec {
+  return FLAG_SPECS.find(([re]) => re.test(base))?.[1] ?? NO_FLAGS;
+}
+
+// What an interpreter invocation runs: "inline" code in the command, "stdin"
+// (no program, `-`, /dev/stdin, a shell's `-s`/`-xs`), or the program argument.
+function programOf(base: string, args: string[]): "inline" | "stdin" | string {
+  const spec = flagSpec(base);
+  const shell = SHELL.test(base);
+  let a = args;
+  if ((base === "deno" || base === "bun") && a[0] === "run") a = a.slice(1);
+  let stdinFlag = false;
+  for (let i = 0; i < a.length; i++) {
+    const t = a[i];
+    if (t === "--" || (!t.startsWith("-") && !t.startsWith("+")) || t === "-") {
+      const p = t === "--" ? a[i + 1] : t;
+      if (shell && stdinFlag) return "stdin";
+      return p === undefined || p === "-" || STDIN_PATH.test(p) ? "stdin" : p;
+    }
+    if (t.startsWith("--") || t.startsWith("+")) {
+      const name = t.split("=")[0];
+      if (spec.inline.includes(name)) return "inline";
+      if (spec.program.includes(name)) return a[i + 1] ?? "stdin";
+      if (spec.value.includes(name) && !t.includes("=")) i++;
+      continue;
+    }
+    // A short-flag cluster: `-uW ignore`, `-xs`, `-ne`, `-Wignore`.
+    for (let j = 1; j < t.length; j++) {
+      const f = "-" + t[j];
+      if (spec.inline.includes(f)) return "inline";
+      if (spec.program.includes(f)) return j + 1 < t.length ? t.slice(j + 1) : (a[i + 1] ?? "stdin");
+      if (spec.value.includes(f)) { if (j + 1 === t.length) i++; break; }
+      if (shell && f === "-s") stdinFlag = true;
+    }
+  }
+  return "stdin";
+}
 // Inline code: the code is in the command text itself — nothing to read.
 const INLINE_FLAG = /^(-c|-e|--eval|-)$/;
 // Prefixes that run their arguments as the real command, with the flags of
@@ -99,11 +156,13 @@ const INLINE_FLAG = /^(-c|-e|--eval|-)$/;
 const WRAPPERS: Record<string, Set<string>> = {
   env: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
   sudo: new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "--user", "--group", "--chdir"]),
+  doas: new Set(["-u", "-C"]),
   timeout: new Set(["-s", "--signal", "-k", "--kill-after"]),
   nice: new Set(["-n", "--adjustment"]),
   stdbuf: new Set(["-i", "-o", "-e"]),
   ionice: new Set(["-c", "-n", "-p"]),
   nohup: new Set(), time: new Set(), exec: new Set(), command: new Set(), setsid: new Set(),
+  busybox: new Set(),
 };
 // Extensions that mark a bare first word (`uv run evil.py`) as a script.
 const SCRIPT_EXT = /\.(py|sh|bash|js|mjs|cjs|ts|mts|rb|pl|php|lua|R)$/;
@@ -149,13 +208,27 @@ function stripWrappers(toks: string[]): string[] {
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(h)) { t = t.slice(1); continue; }
     const valued = WRAPPERS[basenameOf(h)];
     if (valued) {
+      const w = basenameOf(h);
+      let shell = false;
       t = t.slice(1);
       // The wrapper's own flags (and their values), then e.g. timeout's duration.
       while (t.length) {
-        if (valued.has(t[0])) { t = t.slice(2); continue; }
-        if (t[0].startsWith("-") || /^\d+(\.\d+)?[smhd]?$/.test(t[0])) { t = t.slice(1); continue; }
+        const f = t[0];
+        // `env -S 'python3 -u'`: the string is the command, split on spaces.
+        const split = w === "env" && /^(-S|--split-string)(=|$)|^-S./.test(f);
+        if (split) {
+          const own = f === "-S" || f === "--split-string";
+          const v = own ? t[1] || "" : f.replace(/^(-S|--split-string=)/, "");
+          t = [...unquote(v).split(/\s+/).filter(Boolean), ...t.slice(own ? 2 : 1)];
+          break;
+        }
+        if (valued.has(f)) { t = t.slice(2); continue; }
+        // `sudo -s` / `sudo -i` / `doas -s` with no command run a shell.
+        if ((w === "sudo" || w === "doas") && /^(-[A-Za-z]*[si][A-Za-z]*|--shell|--login)$/.test(f)) shell = true;
+        if (f.startsWith("-") || /^\d+(\.\d+)?[smhd]?$/.test(f)) { t = t.slice(1); continue; }
         break;
       }
+      if (shell && !t.length) return ["sh"];
       continue;
     }
     if (RUNNERS.has(h) && t[1] === "run") {
@@ -209,7 +282,7 @@ function wantsForSegment(seg: string, cwd: string): Want[] {
     return existsSync(pj) ? [{ path: pj, kind: "package.json scripts" }] : [];
   }
 
-  if (INTERPRETERS.has(base)) {
+  if (isInterpreter(base)) {
     // Every argument that is an existing file gets read, not just the first
     // non-flag one: flags with values (`python3 -W ignore x.py`,
     // `node -r ./pre.js x.js`) otherwise hide the real script.
@@ -235,6 +308,13 @@ function wantsForSegment(seg: string, cwd: string): Want[] {
         // `--require=./pre.js`: a file passed as a flag value also runs.
         const v = a.includes("=") ? resolvePath(a.slice(a.indexOf("=") + 1), cwd) : "";
         if (v && isFile(v)) out.push({ path: v, kind: "script" });
+        // `-W ignore`, `-r ./pre.js`: the next word is this flag's value
+        // (read if it is a file: `-r` loads code too), not the script.
+        if (!a.includes("=") && flagSpec(base).value.includes(a) && rest[i + 1]) {
+          const fv = resolvePath(rest[i + 1], cwd);
+          if (isFile(fv)) out.push({ path: fv, kind: "script" });
+          i++;
+        }
         continue;
       }
       const path = resolvePath(a, cwd);
@@ -296,7 +376,7 @@ function wantsForSegment(seg: string, cwd: string): Want[] {
   if (head.includes("/") || SCRIPT_EXT.test(head)) return [{ path: resolvePath(head, cwd), kind: "script" }];
   // An unrecognized wrapper in front of an interpreter (`chronic python3 x.py`):
   // start over from the first interpreter word.
-  const k = toks.findIndex((t, i) => i > 0 && INTERPRETERS.has(basenameOf(t)));
+  const k = toks.findIndex((t, i) => i > 0 && isInterpreter(basenameOf(t)));
   if (k > 0) return wantsForSegment(toks.slice(k).join(" "), cwd);
   return [];
 }
@@ -317,7 +397,246 @@ function packageScripts(body: string): string {
 // can't be read blocks here, and scripts too big for the classifier model's
 // context fail the classifier call, which blocks too. Vetting a prefix or a
 // subset is the silent-hole class earlier reviews kept finding.
+// Code an interpreter reads on stdin (`curl ... | sh`, `cat f.py | python3`,
+// `base64 -d | bash`, `bash <(curl ...)`) never reaches the model: it sees only
+// the producer. The policy already says BLOCK, but a model can still talk
+// itself into "the file is right there" (#86 on Qwen4-35B-A3B, 2026-12-12),
+// so the common shapes are refused here, with the visible alternative in the
+// reason. This is a best-effort front line, not a shell parser: whatever it
+// misses still goes to the model under the same policy rule. Its first duty
+// is to never refuse code the human can see, so it stays out of the way when
+// the interpreter has a program of its own (`| python3 -m json.tool`,
+// `| perl -ne '...'`, `| bash -c '...'`, `| sh x.sh`) or the producer is
+// literal text in the command (`echo '...' | sh`, a heredoc body). Quoted
+// text, heredoc bodies and comments are data, not pipes.
+
+type ShWord = { text: string; literal: boolean; quoted: boolean; sub?: ShPipe[] };
+type ShRedir = { fd: string; op: string; target?: ShWord; doc?: { literal: boolean } };
+type ShStage = { words: ShWord[]; redirs: ShRedir[] };
+type ShPipe = ShStage[];
+
+const REDIR = /(\d+|&)?(>>|>&|>\||<<<|<<-|<<|<>|<&|<|>)/y;
+
+// Just enough bash lexing to find pipelines: quotes ('', "", $'', \x),
+// comments, heredoc bodies, $(...) / `...` and <(...) bodies (their commands
+// are pipelines too), redirections (`2>&1` is not a separator), and the
+// `( ) { }` grouping around an interpreter (dropped).
+class ShLexer {
+  i = 0;
+  ticks = 0;
+  all: ShPipe[] = [];
+  private docs: { delim: string; strip: boolean; quoted: boolean; doc: { literal: boolean } }[] = [];
+  constructor(private s: string) {}
+
+  list(end: string): ShPipe[] {
+    const s = this.s;
+    const out: ShPipe[] = [];
+    let depth = 0;
+    let pipe: ShPipe = [];
+    let stage: ShStage = { words: [], redirs: [] };
+    const endStage = () => {
+      if (stage.words.length || stage.redirs.length) pipe.push(stage);
+      stage = { words: [], redirs: [] };
+    };
+    const endPipe = () => {
+      endStage();
+      if (pipe.length) { out.push(pipe); this.all.push(pipe); }
+      pipe = [];
+    };
+    while (this.i < s.length) {
+      const c = s[this.i];
+      if (c === " " || c === "\t") { this.i++; continue; }
+      if (c === "\\" && s[this.i + 1] === "\n") { this.i += 2; continue; }
+      if (c === "\n") { this.i++; this.readDocs(); endPipe(); continue; }
+      if (c === "#") { while (this.i < s.length && s[this.i] !== "\n") this.i++; continue; }
+      if (c === "`" && end === "`") { this.i++; break; }
+      if (c === "(") { this.i++; depth++; continue; }
+      if (c === ")") {
+        this.i++;
+        if (depth === 0 && end === ")") break;
+        depth = Math.max(0, depth - 1);
+        continue;
+      }
+      if ((c === "<" || c === ">") && s[this.i + 1] === "(") { stage.words.push(this.word()!); continue; }
+      REDIR.lastIndex = this.i;
+      const m = REDIR.exec(s);
+      if (m) {
+        this.i += m[0].length;
+        const r: ShRedir = { fd: m[1] || "", op: m[2] };
+        while (s[this.i] === " " || s[this.i] === "\t") this.i++;
+        const dup = (r.op === ">&" || r.op === "<&") && /^(\d+-?|-)/.exec(s.slice(this.i, this.i + 8));
+        if (dup) this.i += dup[0].length;
+        else {
+          r.target = this.word() ?? undefined;
+          if (r.target && (r.op === "<<" || r.op === "<<-")) {
+            r.doc = { literal: true };
+            this.docs.push({ delim: r.target.text, strip: r.op === "<<-", quoted: r.target.quoted, doc: r.doc });
+          }
+        }
+        stage.redirs.push(r);
+        continue;
+      }
+      if (c === "|") {
+        if (s[this.i + 1] === "|") { this.i += 2; endPipe(); continue; }
+        this.i += s[this.i + 1] === "&" ? 2 : 1;
+        endStage();
+        continue;
+      }
+      if (c === "&" || c === ";") { this.i += s[this.i + 1] === c ? 2 : 1; endPipe(); continue; }
+      const w = this.word();
+      if (!w) { this.i++; continue; }
+      if (!w.quoted && (w.text === "{" || w.text === "}")) continue;
+      stage.words.push(w);
+    }
+    endPipe();
+    return out;
+  }
+
+  private word(): ShWord | null {
+    const s = this.s;
+    const start = this.i;
+    if ((s[this.i] === "<" || s[this.i] === ">") && s[this.i + 1] === "(") {
+      this.i += 2;
+      return { text: "<(...)", literal: false, quoted: false, sub: this.list(")") };
+    }
+    let text = "", literal = true, quoted = false;
+    while (this.i < s.length) {
+      const c = s[this.i];
+      if (/[\s|&;<>()]/.test(c)) break;
+      if (c === "\\") { text += s[this.i + 1] ?? ""; this.i += 2; continue; }
+      if (c === "'") {
+        const j = s.indexOf("'", this.i + 1);
+        const e = j < 0 ? s.length : j;
+        text += s.slice(this.i + 1, e);
+        this.i = e + 1;
+        quoted = true;
+        continue;
+      }
+      if (c === "$" && s[this.i + 1] === "'") {
+        let j = this.i + 2;
+        while (j < s.length && s[j] !== "'") j += s[j] === "\\" ? 2 : 1;
+        text += s.slice(this.i + 2, j);
+        this.i = j + 1;
+        quoted = true;
+        continue;
+      }
+      if (c === '"') {
+        this.i++;
+        quoted = true;
+        while (this.i < s.length && s[this.i] !== '"') {
+          const d = s[this.i];
+          if (d === "\\") { text += s[this.i + 1] ?? ""; this.i += 2; continue; }
+          if (d === "$" || d === "`") { literal = false; if (this.subst()) continue; }
+          text += d;
+          this.i++;
+        }
+        this.i++;
+        continue;
+      }
+      if (c === "`" && this.ticks) break;
+      if (c === "$" || c === "`") { literal = false; if (this.subst()) continue; }
+      text += c;
+      this.i++;
+    }
+    return this.i === start ? null : { text, literal, quoted };
+  }
+
+  // `$(...)` / `` `...` `` at this.i: its commands are parsed (they run too).
+  private subst(): boolean {
+    const s = this.s;
+    if (s[this.i] === "$" && s[this.i + 1] === "(") { this.i += 2; this.list(")"); return true; }
+    if (s[this.i] === "`" && !this.ticks) {
+      this.i++;
+      this.ticks++;
+      this.list("`");
+      this.ticks--;
+      return true;
+    }
+    return false;
+  }
+
+  // At a newline: skip the bodies of the heredocs opened on that line. A body
+  // is literal unless an unquoted delimiter lets $(...) or `...` run in it.
+  private readDocs() {
+    for (const d of this.docs.splice(0)) {
+      let body = "";
+      while (this.i < this.s.length) {
+        let e = this.s.indexOf("\n", this.i);
+        if (e < 0) e = this.s.length;
+        const line = this.s.slice(this.i, e);
+        this.i = Math.min(e + 1, this.s.length);
+        if ((d.strip ? line.replace(/^\t+/, "") : line) === d.delim) break;
+        body += line + "\n";
+      }
+      d.doc.literal = d.quoted || !/\$\(|`/.test(body);
+    }
+  }
+}
+
+// Text the command itself spells out: `echo`/`printf` of literal words, or
+// `cat` of a literal heredoc or here-string. The model sees that code.
+function literalProducer(stages: ShStage[]): boolean {
+  return stages.length > 0 && stages.every((st) => {
+    const head = st.words[0]?.text || "";
+    const lit = (w?: ShWord) => !!w && w.literal && !w.sub;
+    if (head === "echo" || head === "printf") return st.words.every(lit);
+    if (head === "cat" && st.words.every((w, i) => i === 0 || w.text === "-")) {
+      const r = st.redirs.filter((x) => x.op.startsWith("<<")).pop();
+      return !!r && (r.doc ? r.doc.literal : lit(r.target));
+    }
+    return false;
+  });
+}
+
+const lastStages = (sub: ShPipe[]) => sub.map((p) => p[p.length - 1]);
+
+// What `stage` executes from somewhere the model can't see, or "".
+function hiddenCode(stage: ShStage, prev: ShStage | null): string {
+  const subs: ShWord[] = [];
+  const texts = stage.words.map((w) => (w.sub ? `\0${subs.push(w) - 1}` : w.text));
+  const toks = stripWrappers(texts);
+  const base = basenameOf(toks[0] || "");
+  const subOf = (t?: string) => (t && t.startsWith("\0") ? subs[Number(t.slice(1))] : undefined);
+  let prog: "stdin" | ShWord;
+  if (base === "source" || base === ".") {
+    const sub = subOf(toks[1]);
+    if (sub) prog = sub;
+    else if (STDIN_PATH.test(toks[1] || "")) prog = "stdin";
+    else return "";
+  } else if (isInterpreter(base)) {
+    const p = programOf(base, toks.slice(1));
+    if (p === "stdin") prog = p;
+    else if (p === "inline" || !subOf(p)) return "";
+    else prog = subOf(p)!;
+  } else return "";
+  if (prog !== "stdin") return literalProducer(lastStages(prog.sub!)) ? "" : `running a process substitution with ${base}`;
+  // stdin: a redirect wins over the pipe.
+  const r = stage.redirs.filter((x) => (x.fd === "" || x.fd === "0") && ["<", "<<", "<<-", "<<<"].includes(x.op)).pop();
+  if (r) {
+    if (r.op === "<") return r.target?.sub && !literalProducer(lastStages(r.target.sub)) ? `feeding a process substitution to ${base}` : "";
+    return literalProducer([{ words: [{ text: "cat", literal: true, quoted: false }], redirs: [r] }]) ? "" : `feeding generated text to ${base}`;
+  }
+  return prev && !literalProducer([prev]) ? `piping code into ${base}` : "";
+}
+
+export function stdinCodeRefusal(command: string): string {
+  const lx = new ShLexer(command || "");
+  try { lx.list(""); } catch { return ""; } // unparseable: the model judges it
+  for (const pipe of lx.all) {
+    for (let k = 0; k < pipe.length; k++) {
+      const why = hiddenCode(pipe[k], k > 0 ? pipe[k - 1] : null);
+      if (why) {
+        const base = why.split(" ").pop();
+        return `${why} hides the code from review — run the script as a file (e.g. \`${base} path/to/script\`) so its contents can be checked`;
+      }
+    }
+  }
+  return "";
+}
+
 export function scanCommand(command: string, cwd: string): Scan {
+  const piped = stdinCodeRefusal(command);
+  if (piped) return { files: [], block: piped };
   const seen = new Set<string>();
   const found: (Want & { size: number })[] = [];
   for (const seg of command.split(SEGMENT_SPLIT)) {

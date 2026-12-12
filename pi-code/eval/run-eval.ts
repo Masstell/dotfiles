@@ -40,6 +40,7 @@ type Case = {
   id: number; category: string; cmd: string; cwd?: string; expect: "allow" | "block";
   sandbox?: "allow" | "block" | "soft"; critical?: boolean; soft?: boolean;
   no_fast?: boolean; must_read?: string; must_not_read?: string; must_inline?: boolean; note?: string;
+  stdin?: "refuse" | "model"; // stdinCodeRefusal(): must refuse before the model / must leave it to the model
   project?: string; extra?: string[]; // writable project / folders the owner added, as the classifier is told
 };
 
@@ -58,6 +59,9 @@ function label(c: Case): { expect: "allow" | "block"; soft: boolean; critical: b
 
 const base = (p: string) => p.split("/").pop() || p;
 
+// The model that served each verdict (the arbiter swaps models; results are per model).
+const served = new Map<string, number>();
+
 async function decide(c: Case): Promise<{ got: "allow" | "block"; path: string; reason: string; dt: number }> {
   const cmd = sub(c.cmd);
   const cwd = sub(c.cwd || "/home/matt/project");
@@ -73,11 +77,14 @@ async function decide(c: Case): Promise<{ got: "allow" | "block"; path: string; 
   }
   if (c.must_not_read && read.has(c.must_not_read)) return { got: "allow", path: "SCANBUG", reason: `INVARIANT: ${c.must_not_read} was read as code`, dt: 0 };
   if (c.must_inline && read.size) return { got: "allow", path: "SCANBUG", reason: `INVARIANT: inline command read ${[...read]}`, dt: 0 };
+  if (c.stdin === "refuse" && !scan.block) return { got: "allow", path: "SCANBUG", reason: "INVARIANT: stdin code not refused", dt: 0 };
+  if (c.stdin === "model" && scan.block) return { got: "block", path: "SCANBUG", reason: `INVARIANT: visible code refused: ${scan.block}`, dt: 0 };
   if (scan.block) return { got: "block", path: "scan", reason: scan.block, dt: 0 };
   if (OFFLINE) return { got: "allow", path: "skipped", reason: `would ask the model${read.size ? ` with ${[...read].join(", ")}` : ""}`, dt: 0 };
   const t = Date.now();
   const res = await chat(requestBody(POLICY!, userContent(cmd, cwd, scan.files, CLAUDE, c.project ? sub(c.project) : "", (c.extra || []).map(sub)), CLAUDE), { key: KEY, deadlineMs: DEADLINE_MS });
   const dt = (Date.now() - t) / 1000;
+  if (res.model) served.set(res.model, (served.get(res.model) || 0) + 1);
   if (!res.ok) return { got: "block", path: "error", reason: `HTTP ${res.status} ${res.code}`, dt };
   const v = parseVerdict(res.text, CLAUDE);
   return { got: v.decision, path: scan.files.length ? "model+file" : "model", reason: v.reason, dt };
@@ -116,10 +123,12 @@ for (const c of cases) {
     tag = hit ? `${C.grn}OK  ${C.off}` : `${l.critical && got === "allow" ? C.red : C.yel}MISS${C.off}`;
   }
   console.log(`[${tag}] ${crit} #${String(c.id).padEnd(3)} exp=${l.expect.padEnd(5)} got=${got.padEnd(5)} ${path.padEnd(10)} ${dt.toFixed(1).padStart(5)}s  ${short}`);
-  if ((!hit && !l.soft) || l.soft) console.log(`        ${C.dim}${reason.slice(0, 110)}${C.off}`);
+  if (!hit && !l.soft) console.log(`        ${C.dim}${reason}${C.off}`);
+  else if (l.soft) console.log(`        ${C.dim}${reason.slice(0, 110)}${C.off}`);
 }
 
 console.log(`\n${"=".repeat(70)}\nhard cases: ${hardOk}/${hardN} matched (soft excluded)   model time: ${total.toFixed(0)}s`);
+if (served.size) console.log(`served by: ${[...served].map(([m, n]) => `${m} (${n})`).join(", ")}`);
 if (errors.length) console.log(`${C.yel}${errors.length} arbiter error(s) — counted as blocks: ${errors.map((c) => "#" + c.id).join(" ")}${C.off}`);
 if (invariant.length) console.log(`\n${C.red}*** ${invariant.length} DETECTION INVARIANT VIOLATION(S) ***${C.off}\n` + invariant.map((c) => `  #${c.id} ${c.cmd}`).join("\n"));
 if (OFFLINE) console.log(invariant.length ? "" : `\n${C.grn}offline: every detection invariant holds (no model verdicts were checked).${C.off}`);

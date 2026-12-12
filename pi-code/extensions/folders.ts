@@ -67,7 +67,7 @@ export default function registerFolders(pi: any, secrets: Secrets) {
   const rwProject = path.isAbsolute(project);
   const home = (() => { try { return fs.realpathSync(os.homedir()); } catch { return os.homedir(); } })();
   const codeDir = process.env.PI_CODE_DIR || "";
-  const canRequest = !!(key && req && nonce && rwProject && !process.env.PI_SUBAGENT);
+  const canRequest = !!(key && req && nonce && rwProject && !process.env.PI_SUBAGENT_CHILD);
   // Once a restart is on its way, nothing else runs: pi only shuts down when the
   // model stops, and a model that keeps going would hit the old mounts.
   let restarting = false;

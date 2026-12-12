@@ -5,30 +5,32 @@
 //   arbiter-provider  provider "arbiter", model "default" (the local GPU)
 //   bash-classifier   tool_call gate: every non-trivial bash command is judged
 //   advisor           ask_advisor tool + /advisor command (second opinion)
-//   web-search        web_search (Brave, when a key is set) + web_fetch
+//   web-search        web_search (Brave, when a key is set)
 //   memory            per-project memory: remember/forget, index, recall, /memories
 //   lint              after edit/write, syntax and lint problems join the tool result
-//   ask-user          ask_user tool: a question with choices, when a decision is yours
 //   plan-mode         /plan: investigate and plan with no file changes
-//   subagent          subagent tool: up to 3 parallel workers with their own context
+//   subagents         the guard every pi-subagents child loads; foreground only;
+//                     no agent definitions that load code; no gate/verify commands
 //   schedule          cron_create / schedule_wakeup: prompts on a schedule in this session
 //   routines          routine_create: scheduled unattended runs that survive restarts; notify
-//   todo              todo_write: a visible task checklist for multi-step work; /todos
 //   undo              checkpoints of the files pi edits; /undo puts them back
 //   folders           request_folder_access, /add-dir, /dirs: more writable folders from the chat
+//
+// Published packages do the rest (pinned in pi-code/npm, loaded from the
+// installed tree by settings.json `packages`, see install.sh): rpiv-todo
+// (todo, /todos), rpiv-ask-user-question (ask_user_question), pi-subagents
+// (subagent), pi-web-access (fetch_content, get_search_content) and pi-lens.
 
 import registerArbiter from "./arbiter-provider.ts";
 import registerClassifier from "./bash-classifier.ts";
 import registerAdvisor from "./advisor.ts";
-import registerWebTools from "./web-search.ts";
+import registerWebSearch from "./web-search.ts";
 import registerMemory from "./memory.ts";
 import registerLint from "./lint.ts";
-import registerAskUser from "./ask-user.ts";
 import registerPlanMode from "./plan-mode.ts";
-import registerSubagent from "./subagent.ts";
+import registerSubagents from "./subagents.ts";
 import registerSchedule from "./schedule.ts";
 import registerRoutines from "./routines.ts";
-import registerTodo from "./todo.ts";
 import registerUndo from "./undo.ts";
 import registerFolders from "./folders.ts";
 import { readSecrets } from "./secrets.ts";
@@ -45,6 +47,9 @@ export default async function (pi: any) {
   // shouldn't wait on a classifier call. Its failure must not stop the classifier.
   try { registerPlanMode(pi); } catch (err: any) { console.error(`homelab extensions: plan mode failed to load: ${String(err?.message || err)}`); }
   registerClassifier(pi, secrets);
+  // Every subagent child loads the same gates (child-guard.ts); this also
+  // blocks the subagent tool if that can't be arranged.
+  registerSubagents(pi);
   // A project's own .pi/extensions and skills would run inside pi's process,
   // where the keys are, and the agent can write them. Decline every project,
   // whatever trust.json or defaultProjectTrust say (a user extension's answer wins).
@@ -52,16 +57,14 @@ export default async function (pi: any) {
   for (const [name, register] of [
     ["arbiter provider", registerArbiter],
     ["advisor", registerAdvisor],
-    ["web tools", registerWebTools],
+    ["web search", registerWebSearch],
     ["memory", registerMemory],
     ["lint", registerLint],
-    ["subagent", registerSubagent],
     ["routines", registerRoutines],
-    ["todo", registerTodo],
     ["undo", registerUndo],
     ["folders", registerFolders],
-    // Workers and routine runs are headless: nobody to ask, nothing to schedule into.
-    ...(process.env.PI_SUBAGENT || process.env.PI_ROUTINE ? [] : ([["ask_user", registerAskUser], ["schedule", registerSchedule]] as const)),
+    // Routine runs (and background subagent runners) are headless: nothing to schedule into.
+    ...(process.env.PI_SUBAGENT_CHILD || process.env.PI_ROUTINE ? [] : ([["schedule", registerSchedule]] as const)),
   ] as const) {
     try {
       await register(pi, secrets);

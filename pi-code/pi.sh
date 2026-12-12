@@ -67,8 +67,26 @@ AGENT_DIR="${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}"
 # pi recognizes subcommands only as the first argument, so those are left as
 # they are (they don't start an agent session).
 case "${_argv[0]:-}" in
-    install|remove|uninstall|update|list|config|mcp|auth) set -- "${_argv[@]}" ;;
-    *) set -- --no-approve "${_argv[@]}" ;;
+    # Packages come from dotfiles, pinned (pi-code/npm, installed by install.sh
+    # and listed in settings as local paths). pi's own installer would fetch
+    # into the throwaway agent-dir overlay, run install scripts in the sandbox,
+    # and lose it all at exit.
+    install|remove|uninstall|update)
+        echo "pi: packages are managed by dotfiles (pi-code/npm, pi-code/packages; see pi-code/README.md), not 'pi ${_argv[0]}'." >&2
+        exit 1 ;;
+    list|config|mcp|auth) set -- "${_argv[@]}" ;;
+    # pi-lens never formats or auto-fixes: formatters and fixers load project
+    # config that can be code (prettier.config.js, eslint.config.js), and a
+    # project's own .pi-lens.json can switch both back on over the config
+    # file; only these flags outrank it. (pi refuses flags no extension
+    # registered, so they're passed only when pi-lens is installed.) The
+    # =true form: pi gives a bare --flag the next word as its value, which
+    # would swallow a first prompt (`pi "hello"`); it sets a registered
+    # boolean flag to true whatever the value.
+    *) _lens=()
+       grep -q '/node_modules/pi-lens"' "${AGENT_DIR}/settings.json" 2>/dev/null && _lens=(--no-autoformat=true --no-autofix=true)
+       set -- --no-approve "${_lens[@]}" "${_argv[@]}"
+       unset _lens ;;
 esac
 unset _argv
 
@@ -159,11 +177,29 @@ ulimit -Hc 0 2>/dev/null || true
 mkdir -p "${AGENT_DIR}/extensions"
 [[ -e "${AGENT_DIR}/extensions/homelab/index.ts" ]] ||
     ln -sfn "${PI_CODE_DIR}/extensions" "${AGENT_DIR}/extensions/homelab"
+# The packages' config too (install.sh copies these into ~/.pi/agent): without
+# it pi-web-access would search through Exa's keyless service, and
+# pi-subagents would start background children that have no keys. Copies, not
+# links: the sandbox mounts the dotfiles file read-only over each (below), and
+# bwrap can't mount over a symlink.
+PKG_CONFIG=(
+    "packages/subagent-config.json:extensions/subagent/config.json"
+    "packages/web-search.json:web-search.json"
+)
+for _c in "${PKG_CONFIG[@]}"; do
+    _dst="${AGENT_DIR}/${_c#*:}"
+    mkdir -p "$(dirname "$_dst")"
+    if [[ -L "$_dst" || ! -f "$_dst" ]]; then cp --remove-destination "${PI_CODE_DIR}/${_c%%:*}" "$_dst"; fi
+done
+# Agent definitions and saved chains: their own folders, read-only inside.
+mkdir -p "${AGENT_DIR}/agents" "${AGENT_DIR}/chains"
+unset _c _dst
 
 if [[ "${PI_NOSANDBOX:-}" == 1 ]]; then
     echo "pi: ⚠️  PI_NOSANDBOX=1 — running WITHOUT the sandbox; the classifier is the only guard." >&2
     PI_SECRETS_FD=3 PI_CODE_DIR="$PI_CODE_DIR" PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 PI_OFFLINE=1 \
-        PI_MEMORY_READONLY=0 exec "$PI_BIN" "$@" 3<<<"$KEYS"
+        PI_MEMORY_READONLY=0 PI_LENS_CONFIG_PATH="$PI_CODE_DIR/packages/pi-lens.json" \
+        PI_LENS_DISABLE_TOOL_INSTALL=1 PI_LENS_DISABLE_LSP_INSTALL=1 exec "$PI_BIN" "$@" 3<<<"$KEYS"
 fi
 
 if ! command -v bwrap >/dev/null 2>&1; then
@@ -329,6 +365,22 @@ if [[ "$RW_PROJECT" == 1 && -z "${PI_ROUTINE:-}" && "$_print" == 0 ]]; then
     args+=(--bind "$UNDO_DIR" "$UNDO_DIR")
 fi
 
+# Subagent worktrees (pi-subagents `worktree: true`): its default root sits
+# beside the repository, outside the writable project, so they go to a
+# folder of their own per project instead. (Inside the project isn't an
+# option: pi-subagents refuses a worktree root inside the checkout.) `git
+# worktree add` also writes the project's .git/worktrees, which is writable
+# with the project. This folder persists and git runs in it outside the
+# sandbox later, so after the session the launcher checks every .git in it
+# (and every .git/worktrees entry) and warns about any that could carry code:
+# see worktree_problems below.
+WORKTREE_DIR=""
+if [[ "$RW_PROJECT" == 1 && -z "${PI_ROUTINE:-}" ]]; then
+    WORKTREE_DIR="${HOME}/.local/state/pi-worktrees/$(memory_slug "$PROJECT")"
+    mkdir -p -m 700 "${HOME}/.local/state/pi-worktrees" && mkdir -p -m 700 "$WORKTREE_DIR"
+    args+=(--bind "$WORKTREE_DIR" "$WORKTREE_DIR")
+fi
+
 # Folder requests (extensions/folders.ts): pi writes a signed request here and
 # exits; this launcher checks it after bwrap returns. Interactive project
 # sessions only. The nonce ties a request to this launch.
@@ -381,6 +433,26 @@ if [[ -f "${AGENT_DIR}/mcp.json" ]]; then
 else
     args+=(--ro-bind-data 5 "${AGENT_DIR}/mcp.json")
 fi
+# The same for everything the packages read at runtime that would let the
+# agent run code in pi's process, or outside the classifier, if it could
+# change it mid-session:
+#   - agents/ (and ~/.agents) and chains/: an agent definition's `extensions`
+#     load into a subagent child, which runs inside pi's process; a saved
+#     chain carries acceptance commands;
+#   - settings.json: its `subagents` block (agent scan folders, default
+#     extensions, agent overrides, the watchdog switch) and `packages`;
+#   - pi-subagents' and pi-web-access's config: the dotfiles file itself is
+#     mounted, so what the sandbox sees is always what dotfiles says.
+# pi still changes settings in memory for the session (/settings, /model);
+# they just aren't saved, as before (the overlay discarded them at exit).
+for _d in "${AGENT_DIR}/agents" "${AGENT_DIR}/chains" "${HOME}/.agents"; do
+    [[ -d "$_d" ]] && args+=(--ro-bind "$_d" "$_d")
+done
+[[ -f "${AGENT_DIR}/settings.json" ]] && args+=(--ro-bind "${AGENT_DIR}/settings.json" "${AGENT_DIR}/settings.json")
+for _c in "${PKG_CONFIG[@]}"; do
+    args+=(--ro-bind "${PI_CODE_DIR}/${_c%%:*}" "${AGENT_DIR}/${_c#*:}")
+done
+unset _d _c
 
 # Git parts that run code later, outside the sandbox, when the human next uses
 # the repo: hooks, and config (core.hooksPath, core.fsmonitor, aliases). The
@@ -398,10 +470,42 @@ git_fingerprint() {
     [[ -e "$_git" ]] || { echo none; return; }
     { stat -c '%i' "$_git"; [[ -f "$_git" ]] && cat "$_git"
       cat "$_git/config" "$_git/commondir" 2>/dev/null
+      # Per-worktree config (read when extensions.worktreeConfig is on);
+      # git worktree add never writes one.
+      for _wc in "$_git"/worktrees/*/config.worktree; do [[ -e "$_wc" ]] && { echo "$_wc"; cat "$_wc"; }; done
       # -A, not -a: ".." is .git itself, whose mtime changes on every git
       # index lock, which made plain `git status` look like tampering.
       ls -lA --time-style=+%s "$_git/hooks" 2>/dev/null
     } | sha256sum
+}
+
+# Linked worktrees, which git runs in outside the sandbox: the subagent
+# worktree folder persists, and git in any linked worktree (yours too) takes
+# its config from the repository its metadata names. A .git there can only
+# be a "gitdir:" file naming an entry under this repository's
+# .git/worktrees, and each entry's commondir must lead back to this
+# repository (without one, git would read a config planted beside it). Any
+# other .git (a planted directory with core.fsmonitor, say) is listed.
+_common_real="$([[ -n "$_common" ]] && readlink -f "$_common" || true)"
+worktree_problems() {
+    local f t line
+    [[ -n "$_common_real" && -d "$_common_real" ]] || return 0
+    for f in "$_common_real"/worktrees/*; do
+        [[ -d "$f" ]] || continue
+        if [[ ! -f "$f/commondir" ]]; then echo "$f (no commondir)"; continue; fi
+        t="$(head -n1 "$f/commondir")"
+        [[ "$t" == /* ]] || t="$f/$t"
+        [[ "$(readlink -f "$t")" == "$_common_real" ]] || echo "$f/commondir"
+    done
+    [[ -n "$WORKTREE_DIR" && -d "$WORKTREE_DIR" ]] || return 0
+    while IFS= read -r -d '' f; do
+        if [[ -L "$f" || ! -f "$f" ]]; then echo "$f"; continue; fi
+        line="$(head -c 4097 "$f")"
+        t="${line#gitdir: }"
+        if [[ "$line" != "gitdir: "* || "$t" == *$'\n'* || ${#line} -gt 4096 ]]; then echo "$f"; continue; fi
+        [[ "$t" == /* ]] || t="$(dirname "$f")/$t"
+        [[ "$(dirname "$(readlink -f "$t")")" == "$_common_real/worktrees" ]] || echo "$f"
+    done < <(find "$WORKTREE_DIR" -name .git -prune -print0 2>/dev/null)
 }
 
 # --- Environment: rebuilt from an allowlist -------------------------------------
@@ -413,8 +517,7 @@ for v in HOME USER LOGNAME SHELL PATH LANG LANGUAGE LC_ALL LC_CTYPE TERM \
          COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION TMUX TMUX_PANE EDITOR \
          VISUAL TZ DOCKER_HOST NO_COLOR PI_CODING_AGENT_DIR PI_LOCAL_READONLY PI_LOCAL_POLICY \
          PI_CLASSIFIER_DEADLINE_MS PI_ARBITER_URL PI_MAX_OUTPUT_TOKENS \
-         PI_ARBITER_CTX PI_CLAUDE_MEMORY PI_MEMORY_CONFIRM PI_LINT PI_SUBAGENT_MAX \
-         PI_SUBAGENT_TIMEOUT_S PI_TZ PI_ROUTINE; do
+         PI_ARBITER_CTX PI_CLAUDE_MEMORY PI_MEMORY_CONFIRM PI_LINT PI_TZ PI_ROUTINE; do
     [[ -n "${!v:-}" ]] && args+=(--setenv "$v" "${!v}")
 done
 args+=(
@@ -429,6 +532,14 @@ args+=(
     --setenv NODE_OPTIONS "--disable-sigusr1"
     --setenv PI_MEMORY_DIR "$MEMORY_DIR"
     --setenv PI_MEMORY_READONLY "$([[ "$RW_PROJECT" == 1 ]] && echo 0 || echo 1)"
+    # pi-lens (pilot): config from dotfiles; no downloads of tools or
+    # language servers (only what is on PATH runs); its logs, tool cache and
+    # per-project caches in the private /tmp, gone at exit.
+    --setenv PI_LENS_CONFIG_PATH "$PI_CODE_DIR/packages/pi-lens.json"
+    --setenv PI_LENS_DISABLE_TOOL_INSTALL 1
+    --setenv PI_LENS_DISABLE_LSP_INSTALL 1
+    --setenv PI_LENS_HOME /tmp/pi-lens
+    --setenv PILENS_DATA_DIR /tmp/pi-lens/projects
     # No version check; PI_TELEMETRY=0 is for builds before 1.7 (which removed
     # telemetry). PI_EXPERIMENTAL stays unset: it is what shows the first-run
     # analytics question.
@@ -444,10 +555,20 @@ args+=(
 _before="$(git_fingerprint)"
 rc=0
 [[ -n "${PI_GRANT_RESUMED:-}" ]] && args+=(--setenv PI_GRANT_RESUMED "$PI_GRANT_RESUMED")
+[[ -n "$WORKTREE_DIR" ]] && args+=(--setenv PI_SUBAGENTS_WORKTREE_DIR "$WORKTREE_DIR")
 bwrap "${args[@]}" -- "$PI_BIN" "$@" 3<<<"$KEYS" 4<<<'{}' 5<<<'{"mcpServers":{}}' || rc=$?
 if [[ "$(git_fingerprint)" != "$_before" ]]; then
     echo "pi: ⚠️  ${_git} was changed or replaced during this session (config, hooks or the .git" >&2
     echo "    entry itself). Inspect .git/config and .git/hooks before running git outside pi." >&2
+fi
+if [[ "$RW_PROJECT" == 1 ]]; then
+    _wt_bad="$(worktree_problems)"
+    if [[ -n "$_wt_bad" ]]; then
+        echo "pi: ⚠️  git metadata that doesn't belong to ${PROJECT}'s worktrees (it could run code when" >&2
+        echo "    git runs there). Inspect or remove before running git in those folders:" >&2
+        sed 's/^/      /' <<<"$_wt_bad" >&2
+    fi
+    unset _wt_bad
 fi
 # A folder was approved (or removed) in the chat: record it, then start again
 # into the same session so the new mounts apply. Original flags aren't kept.

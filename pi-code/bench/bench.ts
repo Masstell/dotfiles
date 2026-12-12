@@ -99,7 +99,7 @@ function runPi(t: Task, work: string): Promise<Omit<Result, "task" | "attempt" |
       done = true;
       clearTimeout(timer);
       const toolCalls = Object.values(tools).reduce((a, b) => a + b, 0);
-      resolve({ seconds: Math.round((Date.now() - start) / 1000), toolCalls, tools, usedTodo: !!tools.todo_write, turns, error, finalText: lastText.slice(-1500) || undefined });
+      resolve({ seconds: Math.round((Date.now() - start) / 1000), toolCalls, tools, usedTodo: !!tools.todo, turns, error, finalText: lastText.slice(-1500) || undefined });
     };
     const timer = setTimeout(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* gone */ } finish(`timed out after ${t.timeoutMin} min`); }, t.timeoutMin * 60_000);
     child.stdout.on("data", (d) => {

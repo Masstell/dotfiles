@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Offline tests for the workflow extensions (plan mode, lint, todo, undo), run
+# Offline tests for the workflow extensions (plan mode, lint, undo, ...), run
 # with the jiti that ships inside pi. No model calls, no keys needed.
 _HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # PI_AGENT_HOME: a pi build other than the installed one (testing an upgrade).

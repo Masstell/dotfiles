@@ -1,0 +1,13 @@
+{
+  "asyncByDefault": false,
+  "forceTopLevelAsync": false,
+  "autoResume": false,
+  "toolActivation": "eager",
+  "disabledFeatures": ["session-sharing", "external-machines", "panes", "workflow-scripts", "agent-management", "watchdog", "gates"],
+  "scheduledRuns": { "enabled": false },
+  "parallel": { "maxTasks": 2147483647, "concurrency": 2147483647 },
+  "globalConcurrencyLimit": 2147483647,
+  "maxSubagentSpawnsPerRun": 2147483647,
+  "maxSubagentDepth": 2147483647,
+  "timeoutMs": 2147483647
+}

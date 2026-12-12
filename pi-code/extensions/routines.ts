@@ -29,7 +29,7 @@ const text = (t: string, isError = false) => ({ content: [{ type: "text", text: 
 /** Why this session may not create, change or delete routines, or "" if it may. */
 function cannotManage(ctx: any): string {
   if (process.env.PI_ROUTINE) return "A routine run cannot create, change or delete routines.";
-  if (process.env.PI_SUBAGENT) return "A subagent cannot manage routines.";
+  if (process.env.PI_SUBAGENT_CHILD) return "A subagent cannot manage routines.";
   if (!ctx?.hasUI) return "Routines can only be created or changed in an interactive pi session, where the owner approves them.";
   return "";
 }
@@ -100,7 +100,7 @@ export default function registerRoutines(pi: any, secrets: Secrets) {
     });
     return;
   }
-  if (process.env.PI_SUBAGENT) return;
+  if (process.env.PI_SUBAGENT_CHILD) return;
 
   pi.registerTool({
     name: "routine_create",

@@ -55,6 +55,25 @@ async function classify(command: string, cwd: string, scan: { files: any[] }, ke
   }
 }
 
+// Tools that fetch URLs: pi-web-access's fetch_content (url or urls, an
+// optional proxy). Its web search is off (pi-code/packages/web-search.json);
+// get_search_content only reads what an earlier call fetched.
+export const FETCH_TOOLS = new Set(["fetch_content"]);
+
+const quote = (s: string) => `'${s.replace(/'/g, "%27")}'`;
+
+/** A fetch tool call as the equivalent curl command line, or "" when it names
+ *  only local paths (a file or video on disk). Anything else is judged, so an
+ *  odd spelling of a URL can't skip the classifier. */
+export function fetchAsCurl(input: any): string {
+  const all = [input?.url, ...(Array.isArray(input?.urls) ? input.urls : [])]
+    .filter((u) => typeof u === "string" && u.trim()).map((u: string) => u.trim());
+  const urls = all.filter((u) => !/^(\/|\.\.?\/|~\/|file:\/\/\/)/i.test(u));
+  if (!urls.length) return "";
+  const proxy = typeof input?.proxy === "string" && input.proxy.trim() ? ` -x ${quote(input.proxy.trim())}` : "";
+  return `curl -sL${proxy} ${urls.map(quote).join(" ")}`;
+}
+
 function blocked(ctx: any, reason: string) {
   try { ctx?.ui?.notify?.(`⛔ bash blocked: ${reason}`, "warning"); } catch { /* headless */ }
   return { block: true, reason: `Blocked by local safety classifier: ${reason}` };
@@ -79,11 +98,12 @@ export default function registerClassifier(pi: any, secrets: Secrets) {
 
       const cwd = ctx?.cwd || process.cwd();
 
-      // web_fetch is an outbound request like any `curl`: judge it as one, so
+      // A fetch is an outbound request like any `curl`: judge it as one, so
       // data packed into a URL or a call to LAN infrastructure gets a verdict.
-      if (tool === "web_fetch") {
-        const url = String(input.url ?? "").replace(/'/g, "%27");
-        const verdict = await classify(`curl -sL '${url}'`, cwd, { files: [] }, secrets.arbiterKey, ctx);
+      if (FETCH_TOOLS.has(tool)) {
+        const command = fetchAsCurl(input);
+        if (!command) return; // local paths only: the sandbox decides what is readable
+        const verdict = await classify(command, cwd, { files: [] }, secrets.arbiterKey, ctx);
         if (verdict.decision === "block") return blocked(ctx, verdict.reason || "unsafe request");
         return;
       }

@@ -294,7 +294,7 @@ export default function registerUndo(pi: any) {
   const dir = process.env.PI_UNDO_DIR || "";
   // Only a writable project session has anything to undo; workers and routine
   // runs are covered by the session that started them, or by nobody.
-  if (!path.isAbsolute(project) || !path.isAbsolute(dir) || process.env.PI_SUBAGENT || process.env.PI_ROUTINE) return;
+  if (!path.isAbsolute(project) || !path.isAbsolute(dir) || process.env.PI_SUBAGENT_CHILD || process.env.PI_ROUTINE) return;
   const store = new Store(path.join(dir, "files"));
   let realProject = project;
   let checkpoints: Checkpoint[] = [];

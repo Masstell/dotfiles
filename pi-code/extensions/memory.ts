@@ -7,7 +7,8 @@
 // - Only remember writes notes that count: each is signed with a key pi gets
 //   on fd 3 (PI_MEMORY_KEY), and unsigned or altered files are ignored.
 // - Every save is shown to the user. Once the session has taken in web
-//   content (web_fetch, web_search, curl/wget/git clone in bash), every
+//   content (fetch_content, web_search, curl/wget/git clone in bash, a
+//   subagent that did any of those), every
 //   further save asks the user first; headless runs refuse.
 // - In a read-only session (pi started outside a project) memory is read-only.
 //
@@ -26,7 +27,9 @@ import { hasMarked, showReview } from "./review.ts";
 
 const ON = /^(1|true|yes|on)$/i;
 const OFF = /^(0|false|no|off)$/i;
-export const WEB_TOOLS = new Set(["web_fetch", "web_search"]);
+// fetch_content / get_search_content / source_check are pi-web-access's;
+// web_fetch was ours before it (still found in older sessions' history).
+export const WEB_TOOLS = new Set(["web_search", "fetch_content", "get_search_content", "source_check", "web_fetch"]);
 // Commands the agent runs that bring outside text into the conversation:
 // downloads, URLs, GitHub issue/PR text. Package installs and your own `!`
 // commands don't count: nearly every session has them, and asking every time
@@ -75,6 +78,87 @@ export function reviewHead(n: NoteFields, updating: boolean): string[] {
   ];
 }
 
+/** Whether a tool call brings outside (web) text into the conversation. */
+export function isWebUse(event: any): boolean {
+  const tool = String(event?.toolName || "");
+  return WEB_TOOLS.has(tool) || (tool === "bash" && WEB_BASH.test(String(event?.input?.command || "")));
+}
+
+// Tools whose path arguments only read (notes are read with read).
+// Everything else, including every package tool and any a later release
+// adds, is held to the rule below.
+const MEMORY_READ_TOOLS = new Set(["read", "ls", "grep", "find", "remember", "forget"]);
+// Argument names that hold a path; the path-shaped pattern is checked there
+// only (elsewhere, such as a subagent's task, it may be prose).
+const PATH_KEY = /path|file|dir|cwd|output|target|dest|root|url|uri/i;
+
+/** Every string in a tool call's input, with the name of the field it is in. */
+function stringLeaves(v: any, key = "", out: { key: string; value: string }[] = [], depth = 0) {
+  if (depth > 64) throw new Error("tool input nested too deeply to check");
+  if (typeof v === "string") out.push({ key, value: v });
+  else if (Array.isArray(v)) for (const x of v) stringLeaves(x, key, out, depth + 1);
+  else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) stringLeaves(x, k, out, depth + 1);
+  return out;
+}
+
+/** Whether any argument of a tool call resolves to a path inside project
+ *  memory: against the session's cwd and against every cwd the call names
+ *  (a subagent's relative output resolves in its child's directory). */
+export function touchesMemory(input: any, cwd: string): boolean {
+  const st = (globalThis as any)[STASH];
+  if (!st?.dir) return false;
+  const dir: string = st.dir;
+  const realDir = (() => { try { return fs.realpathSync(dir); } catch { return dir; } })();
+  const inside = (abs: string) => abs === realDir || abs === dir || abs.startsWith(realDir + path.sep) || abs.startsWith(dir + path.sep);
+  const leaves = stringLeaves(input);
+  const bases = [cwd, ...leaves.filter((l) => /^cwd$/i.test(l.key) && l.value.trim()).map((l) => resolveToolPath(l.value, cwd))];
+  return leaves.some(({ key, value }) =>
+    !!value.trim() && ((PATH_KEY.test(key) && MEM_PATH.test(value)) || bases.some((b) => inside(resolveToolPath(value, b)))));
+}
+
+/** ast_grep_replace (applied) rewrites whole folders: one that holds project memory counts too. */
+function folderHoldsMemory(paths: any, cwd: string): boolean {
+  const st = (globalThis as any)[STASH];
+  if (!st?.dir || !Array.isArray(paths)) return false;
+  const targets = [st.dir as string];
+  try { targets.push(fs.realpathSync(st.dir)); } catch { /* not created yet */ }
+  return paths.some((p) => {
+    if (typeof p !== "string" || !p.trim()) return false;
+    // A glob rewrites under its fixed part.
+    const fixed = p.trim().split(/[*?[{]/)[0];
+    const abs = resolveToolPath(fixed || ".", cwd);
+    return targets.some((t) => abs === path.parse(abs).root || t.startsWith(abs.replace(/\/+$/, "") + path.sep));
+  });
+}
+
+/** Memory changes only through remember/forget. The folder is writable for
+ *  this process, so shell and file tools are kept off it: bash by what its
+ *  command names, every other tool (but the readers) by any argument that
+ *  resolves into the folder, whatever the field is called: pi's edit/write,
+ *  pi-lens's ast_grep_replace paths and lens_diagnostic_mark filePath, a
+ *  subagent's output wherever it sits, and whatever a package adds later.
+ *  (Unsigned files are ignored anyway; this stops deletes and clutter.)
+ *  Shared with subagent children (child-guard.ts), which run in this process. */
+export function memoryGate(event: any, cwd: string): { block: true; reason: string } | undefined {
+  const st = (globalThis as any)[STASH];
+  if (!st?.dir) return undefined;
+  const dir: string = st.dir;
+  const realDir = (() => { try { return fs.realpathSync(dir); } catch { return dir; } })();
+  const tool = String(event?.toolName || "");
+  const input = event?.input || {};
+  if (tool === "bash") {
+    const cmd = String(input.command || "");
+    if (MEM_PATH.test(cmd) || cmd.includes(dir) || cmd.includes(realDir)) {
+      return { block: true, reason: "Project memory changes only through the remember and forget tools; read notes with the read tool." };
+    }
+  } else if (!MEMORY_READ_TOOLS.has(tool)) {
+    if (touchesMemory(input, cwd) || (tool === "ast_grep_replace" && (input.apply === true || input.apply === "true") && folderHoldsMemory(input.paths, cwd))) {
+      return { block: true, reason: "Project memory changes only through the remember and forget tools." };
+    }
+  }
+  return undefined;
+}
+
 export default function registerMemory(pi: any, secrets: Secrets) {
   const g = globalThis as any;
   g[STASH] ??= {
@@ -90,13 +174,12 @@ export default function registerMemory(pi: any, secrets: Secrets) {
   delete process.env.PI_MEMORY_DIR;
   delete process.env.PI_MEMORY_READONLY;
   const key = secrets.memoryKey;
-  const realDir = (() => { try { return fs.realpathSync(dir); } catch { return dir; } })();
   let claudeOn = ON.test(process.env.PI_CLAUDE_MEMORY || "");
   let snapshot = "";                 // the index section; rebuilt at session start / compaction / toggle
   let recalled = new Set<string>();  // note versions already injected this session
   let webTainted = false;            // the session has taken in web content
-  // Subagents (subagent.ts) report web content their workers read; it lands
-  // in this session through their results.
+  // Subagent children (child-guard.ts) report web content they read; it
+  // lands in this session through their results.
   (globalThis as any)[Symbol.for("homelab.pi.memory.webTaint")] = () => { webTainted = true; };
 
   const notes = () => loadNotes(dir, key);
@@ -124,7 +207,9 @@ export default function registerMemory(pi: any, secrets: Secrets) {
       if (e?.type === "compaction") recalled = new Set();
       const m = e?.message;
       if (m?.role === "toolResult" && WEB_TOOLS.has(String(m.toolName))) webTainted = true;
-      if (m?.role === "toolResult" && m.toolName === "subagent" && m.details?.web) webTainted = true;
+      // A child's own tool calls aren't in this branch, so any subagent result
+      // counts: it may carry web text in (conservative: remember asks first).
+      if (m?.role === "toolResult" && m.toolName === "subagent") webTainted = true;
       if (m?.role === "assistant" && Array.isArray(m.content)) {
         for (const part of m.content) {
           if (part?.type === "toolCall" && part.name === "bash" && WEB_BASH.test(String(part.arguments?.command || ""))) webTainted = true;
@@ -154,26 +239,9 @@ export default function registerMemory(pi: any, secrets: Secrets) {
   // Memory changes only through remember/forget. The folder is writable for
   // this process, so shell and file tools are kept off it. (Unsigned files
   // are ignored anyway; this stops deletes and clutter.)
-  pi.on("tool_call", async (event: any) => {
-    const tool = String(event?.toolName || "");
-    const input = event?.input || {};
-    if (WEB_TOOLS.has(tool)) webTainted = true;
-    if (tool === "bash") {
-      const cmd = String(input.command || "");
-      if (WEB_BASH.test(cmd)) webTainted = true;
-      if (MEM_PATH.test(cmd) || cmd.includes(dir) || cmd.includes(realDir)) {
-        return { block: true, reason: "Project memory changes only through the remember and forget tools; read notes with the read tool." };
-      }
-    } else if (!["read", "ls", "grep", "find", "remember", "forget"].includes(tool)) {
-      const raw = String(input.path || input.file_path || "");
-      if (raw) {
-        const abs = resolveToolPath(raw, process.cwd());
-        if (MEM_PATH.test(raw) || abs === realDir || abs.startsWith(realDir + path.sep) || abs.startsWith(dir + path.sep)) {
-          return { block: true, reason: "Project memory changes only through the remember and forget tools." };
-        }
-      }
-    }
-    return undefined;
+  pi.on("tool_call", async (event: any, ctx: any) => {
+    if (isWebUse(event)) webTainted = true;
+    return memoryGate(event, ctx?.cwd || process.cwd());
   });
 
   pi.on("before_agent_start", async (event: any, ctx: any) => {

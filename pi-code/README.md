@@ -4,12 +4,15 @@ The [pi](https://pi.dev) coding agent as an occasional local-model stand-in
 for Claude Code: pi on the arbiter's default model, inside a bubblewrap
 sandbox, with a bash classifier we own, an advisor for second opinions, web
 search, per-project memory that stays private to the local model, and
-workflow tools: lint feedback, `ask_user`, plan mode, parallel subagents,
-and scheduling: in-session jobs and unattended routines that report to you.
+workflow tools: lint feedback, plan mode, undo, and scheduling: in-session
+jobs and unattended routines that report to you. Published pi packages,
+pinned with pi, add a task list, Claude Code-style questions, subagents,
+page fetching and pi-lens diagnostics ([Packages](#packages)).
 
 ```
 pi-code/
-├── npm/                       pi pinned with its whole dependency tree (package.json + lockfile)
+├── npm/                       pi and its packages pinned with their whole dependency tree (package.json + lockfile)
+├── packages/                  config for those packages (subagents, web fetch, pi-lens)
 ├── pi.sh                      `pi` on PATH: builds the sandbox, then runs pi in it
 ├── extensions/                → ~/.pi/agent/extensions/homelab (auto-loaded)
 │   ├── index.ts               entry point; wires the modules below
@@ -19,14 +22,15 @@ pi-code/
 │   ├── classifier-core.ts     classifier decision logic (shared with the eval)
 │   ├── bash-classifier.ts     tool_call hook: gates bash, fails closed
 │   ├── advisor.ts             ask_advisor tool + /advisor command
-│   ├── web-search.ts          web_search (Brave) + web_fetch tools
+│   ├── web-search.ts          web_search (Brave, key on fd 3)
 │   ├── memory-core.ts         project memory: storage, index, recall, write checks
 │   ├── memory.ts              remember/forget tools, recall hook, /memories
 │   ├── lint.ts                after edit/write: syntax and lint problems join the result
-│   ├── ask-user.ts            ask_user tool (a question with choices)
 │   ├── plan-mode.ts           /plan: investigate and plan, no file changes
-│   ├── subagent.ts            subagent tool: parallel workers with their own context
-│   ├── todo.ts                todo_write tool: a visible task checklist; /todos
+│   ├── subagents.ts           pi-subagents shim: every child must load child-guard; no keyless runners,
+│   │                          no code from agent definitions, no gate/verify commands
+│   ├── subagents-off.ts       the stand-in required when the guard can't be: no child starts
+│   ├── child-guard.ts         the gates every subagent child loads (plan mode, memory, classifier)
 │   ├── undo.ts                checkpoints of files pi edits; /undo
 │   ├── folders.ts             request_folder_access, /add-dir, /dirs, /remove-dir
 │   ├── schedule.ts            cron_create / schedule_wakeup: prompts on a schedule in this session
@@ -60,6 +64,8 @@ installer (re-run by the 30-minute update timer whenever the repo changes):
   changing the lockfile upgrades every VM;
 - links `~/.local/bin/pi` → `pi.sh` and `~/.pi/agent/extensions/homelab` →
   `extensions/`;
+- lists the [packages](#packages) installed with pi in `settings.json` as
+  local paths, and links their config from `packages/`;
 - sets `defaultProvider: arbiter`, `defaultModel: default`,
   `httpIdleTimeoutMs ≥ 900000` (pi's default 300 s abandons requests the
   arbiter would still serve), `enableAnalytics: false` and
@@ -264,10 +270,19 @@ says so and uses the default. When to swap models back is the arbiter's call.
 
 ## Web
 
-`web_search` (Brave Search API; registered only when `BRAVE_API_KEY` is set)
-returns titles, URLs and snippets. `web_fetch` GETs a URL — judged by the
-classifier like the equivalent `curl` — and returns its text
-(HTML stripped, capped at ~40K chars) without a classified `curl` round trip.
+`web_search` (ours, Brave Search API; registered only when `BRAVE_API_KEY` is
+set) returns titles, URLs and snippets. Pages are read with pi-web-access's
+`fetch_content` (readable markdown, raw bodies, PDFs, GitHub repos cloned
+into the private `/tmp`, several URLs at once) and `get_search_content` (pages
+through what an earlier fetch stored). Every fetch is judged by the
+classifier as the equivalent `curl` (all its URLs, and its proxy), so data
+packed into a URL or a call to LAN infrastructure gets a verdict; local
+paths aren't judged (the sandbox decides what is readable). LAN pages
+(192.168.0.0/16) are allowed through pi-web-access's SSRF guard, so pi can
+read LAN services during an internet outage. pi-web-access's own search is
+off (it would read keys from env or its config file, which the agent can
+read, and defaults to Exa's keyless service), and it fetches only directly:
+no hosted readers (Jina), no browser cookies. Config: `packages/web-search.json`.
 
 ## Memory
 
@@ -300,7 +315,12 @@ Per-project notes for future sessions, kept away from Claude Code.
   Updates and `forget` move the old version to `archive/`. A note file is
   read whole only once its signature checks out (checked as it streams),
   so a huge planted file costs a read, not pi's memory. Shell and file
-  tools are blocked from the folder, and both classifier policies say so.
+  tools are blocked from the folder (bash by what its command names; any
+  other tool but the readers by any argument that resolves into it,
+  whatever the field: `edit`/`write`, pi-lens's `ast_grep_replace` paths
+  (and an applied rewrite of a folder holding it) and
+  `lens_diagnostic_mark`, a subagent's `output` anywhere in the call or an
+  agent's default one), and both classifier policies say so.
 - **`/memories`** — `list`, `show <name>`, `forget <name>`,
   `restore <name>`, `claude on|off`, `confirm on|off`.
 - **Claude Code's memory** for the same project can be shown read-only (its
@@ -320,41 +340,43 @@ Per-project notes for future sessions, kept away from Claude Code.
   JSON and YAML parsing; shellcheck, ruff, yamllint and gofmt are used when
   installed in system paths. Project-local linters never run (they would run
   outside the classifier). `PI_LINT=0` turns it off.
-- **`ask_user`** (`ask-user.ts`): the model asks you a question with 2-5
-  choices plus a typed answer, instead of guessing. Headless runs are told
-  nobody can answer, so the model decides and states its assumption.
-- **Plan mode** (`plan-mode.ts`): `/plan` or `pi --plan`. edit/write are off,
-  bash runs only read-only commands (an allowlist: no redirects, command
-  substitution, `rm`/`mv`/`sed -i`, git writes, installs or scripts), and the
-  model ends with a numbered plan. pi then asks: execute it, keep planning,
+- **Questions** (`ask_user_question`, rpiv-ask-user-question): Claude Code's
+  AskUserQuestion: up to 4 questions in one tabbed dialog, 2-4 options each
+  with descriptions, multi-select, notes, a typed answer. In print mode the
+  tool isn't offered at all, so the model decides and says what it assumed.
+- **Plan mode** (`plan-mode.ts`): `/plan` or `pi --plan`. Only tools on a
+  read-only list run (`PLAN_TOOLS`: read, grep, find, ls, web search and
+  page fetches, `todo`, `ask_user_question`, pi-lens's diagnostics and
+  search tools, the subagent status tools); anything else, including a tool
+  a package adds later, is blocked and hidden. `lsp_navigation` runs only its
+  read operations (no rename or code actions), `ast_grep_replace` and
+  `lens_diagnostic_mark` are off, and `subagent` launches only children that
+  write nothing: no `output` file (an agent with a default one, like
+  `scout`, needs `output: false`), no worktree, no gate or acceptance
+  commands; the children get plan mode's gate too. Bash runs only read-only
+  commands (an allowlist: no redirects, command substitution,
+  `rm`/`mv`/`sed -i`, git writes, installs or scripts), and the model ends
+  with a numbered plan. pi then asks: execute it, keep planning,
   or leave plan mode. A guardrail for intent; the classifier and sandbox
   still decide what is safe. The state survives a resume.
-- **Subagents** (`subagent.ts`): the `subagent` tool runs 1-6 self-contained
-  tasks in fresh pi workers, at most 3 at a time (`PI_SUBAGENT_MAX`, up to 4),
-  and returns each worker's final answer (capped at 20k characters each).
-  - `explore` (default): read, search, bash, web; told not to edit.
-  - `work`: can also edit; meant for tasks that touch different files.
-  - Workers run in the same sandbox with the same extensions: their bash is
-    classified, project extensions stay off, memory is read-only, keys arrive
-    on a descriptor, `--disable-sigusr1` applies, and they can't start
-    workers or ask you questions. In plan mode every worker is explore-only
-    with plan mode's bash allowlist.
-  - Web content a worker read counts as web content for this session's memory
-    confirmation. A worker times out after 20 minutes (`PI_SUBAGENT_TIMEOUT_S`).
-
-- **Task list** (`todo.ts`): for work with 3 or more steps, the model writes
-  its plan as a checklist with `todo_write` and ticks it off as it goes; you
-  see it above the input (`☐` to do, `◐` in progress, `☑` done; it folds to
-  one line when everything is done). One item is in progress at a time. The
-  list is kept in the session, so `/tree`, `/fork` and `/resume` show the
-  list as it was at that point. `/todos` prints it.
+- **Subagents** (`subagent`, pi-subagents): named agents (`scout`,
+  `worker`, `reviewer`, `oracle`, `delegate`, `researcher`, …, plus your own
+  in `~/.pi/agent/agents`), one at a time, in parallel (`tasks`) or in order
+  (`chain`), with fresh or forked context, resume and steering, child
+  sessions saved under the parent's, and `/parallel-review`-style prompts.
+  See [Packages](#packages) for how children are guarded.
+- **Task list** (`todo`, rpiv-todo): Claude Code's task model: the model
+  writes its plan as tasks and ticks them off; you see them above the input.
+  Tasks can depend on each other (`blockedBy`); the list follows the session
+  (`/tree`, `/fork`, `/resume`, compaction). `/todos` prints it.
 - **Undo** (`undo.ts`), Claude Code's checkpoint model: each prompt you send
   starts a checkpoint, and just before pi's `edit` or `write` tool changes a
   file, pi keeps a copy of it as it was (once per file per checkpoint).
   `/undo` lists your recent prompts (the last 100) and puts the files pi
   changed back as they were before the one you pick, deleting files pi
   created since, after showing which files change.
-  - Only `edit`/`write` changes are tracked. What bash commands (or workers)
+  - Only `edit`/`write` changes are tracked. What bash commands, subagents,
+    pi-lens's `ast_grep_replace` / `lens_diagnostic_mark` or an LSP rename
     change isn't, like Claude Code; `/undo` says so each time. Files outside
     the project (folders added with `/add-dir`) aren't tracked. A message you
     type while pi is working starts its own checkpoint when pi takes it. The conversation isn't rewound (`/tree` does
@@ -443,8 +465,10 @@ or "look again in 10 minutes":
   paste is ignored. The view hides while another dialog (another tool's
   approval) is on top of it, and shows again when it is back on top; and
   the tools that ask you (`routine_create`, `routine_delete`,
-  `request_folder_access`, `remember`, `forget`, `ask_user`) run one at a
-  time, never in parallel with the other tool calls of the same message.
+  `request_folder_access`, `remember`, `forget`) run one at a time, never in
+  parallel with the other tool calls of the same message. (`ask_user_question`
+  is rpiv's and sets no execution mode; if it shares a message with one of
+  these, its dialog and the approval view take turns on screen.)
   Only then is it saved, signed, to `~/.local/share/pi-routines/<name>.json`, and
   `routine_create` reads it back as the runner will: if it wouldn't load, it
   says so rather than "created", and the folder is left as it was (the
@@ -528,12 +552,20 @@ cd eval
 ./run-eval.sh --offline    # detection invariants only, no model
 ./run-eval.sh --only=92,107
 ./memory-eval.sh           # project memory: recall, restraint, write checks (offline)
-./workflow-eval.sh         # plan-mode allowlist, lint on real files, task list, undo (offline)
+./workflow-eval.sh         # plan-mode allowlist, lint on real files, undo (offline)
+./packages-eval.sh         # packages: install settings, child guard, fetch gate, real pi + subagents (offline)
 ./routines-eval.sh         # cron, scheduling, routine signing, the runner end to end (offline)
 ./context-eval.sh          # arbiter context window: catalog pick, live re-register, cache (offline)
 ```
 
-`workflow-eval.sh` also covers the task list and undo (a real restore of
+`packages-eval.sh` runs the real pi from `PI_AGENT_HOME` with the settings
+install.sh writes, against a fake arbiter that scripts the model: the parent
+runs two subagents in parallel (one writes a file, one tries `rm -rf`, which
+the classifier blocks inside the child), asks for a background one (refused),
+and fetches a LAN page (allowed, judged as `curl`) and an exfiltrating URL
+(blocked). It also checks every package's tools load and that no npm runs.
+
+`workflow-eval.sh` also covers undo (a real restore of
 files pi's tools changed, bash changes left alone, the project's `.git` left
 alone, a tampered copy refused, no writing through a link out of the
 project).
@@ -617,6 +649,112 @@ Measured on 0.84.x with the host policy, before the sandbox:
 - The model was right on every command it actually saw; every bug was in the
   harness around it (fast path, framing, what it was shown).
 
+## Packages
+
+Published pi packages replace what we used to write ourselves. They are
+pinned in `npm/package.json` next to pi (same lockfile, same `npm ci
+--ignore-scripts`, scanned by vulnwatch's Trivy), and install.sh lists them in
+`~/.pi/agent/settings.json` `packages` as **local paths** into the installed
+tree. So pi never runs npm or git for them (nothing is fetched at startup,
+nothing installs scripts), and the agent can't add or swap one: the tree is
+read-only in the sandbox and `pi install|remove|update` are refused by
+`pi.sh`. `npmCommand: ["npm", "--ignore-scripts"]` covers anything else that
+makes pi run npm. To bump one: change its version in `npm/package.json`,
+regenerate the lockfile, re-run the evals.
+
+| Package | Gives | Replaced |
+|---|---|---|
+| `@juicesharp/rpiv-todo` | `todo`, `/todos` | `todo.ts` |
+| `@juicesharp/rpiv-ask-user-question` | `ask_user_question` | `ask-user.ts` |
+| `pi-subagents` | `subagent` and its agents, `/parallel-*` prompts | `subagent.ts` |
+| `pi-web-access` | `fetch_content`, `get_search_content` | `web_fetch` |
+| `pi-lens` (pilot) | diagnostics after edits, ast-grep and LSP tools | — (`lint.ts` stays) |
+
+**Subagents.** Foreground children are sessions inside pi's own process
+and never load our extensions by themselves, so `subagents.ts` registers
+`child-guard.ts` as a required child extension, for every runner: each child
+gets plan mode's gate, the memory gate, the bash/fetch classifier and our
+`web_search`, even if an agent sets `extensions: []`; a child that can't load
+it isn't started, and external CLI agents (claude, codex, cursor) and SSH
+machines are refused. If that registration fails, a stand-in that always
+throws (`subagents-off.ts`) is required instead, so every way of starting a
+child fails closed: the tool, `/run`, `/chain`, `/parallel`, prompts and RPC.
+Nothing in an agent definition may run code in pi's process: before a launch
+`subagents.ts` resolves the agents it names the way pi-subagents does (user
+folders, `agentScanDirs`, the project's only if trusted, builtin, package)
+and refuses one whose `extensions` name anything but the child guard and
+pi-web-access, whose `tools` hold a path (an extension in disguise), or that
+sets `permissions` (which loads an extension from the agent dir). The model
+can't write agents anyway: `agent-management` is off, and `~/.pi/agent/agents`,
+`chains`, `~/.agents` and `settings.json` are read-only in the sandbox, as
+are the packages' config files (the dotfiles copy is mounted over them; they
+are copies, not links, because bwrap can't mount over a link). Commands
+pi-subagents would run itself are refused: a `gate`, `acceptance.verify`
+(as an object or a JSON string), an agent's default acceptance with verify
+commands, anywhere in a call (top level, `options`, `tasks`, `chain`,
+`parallel`) and in workflow children's `subagent_launch`, read with
+pi-subagents' own normalizer. They run on the host side AFTER the child
+finishes, with the call's own `env` and `cwd`, on files the child may have
+rewritten, so a verdict at launch wouldn't hold by the time they run (a
+`tool_call` hook can't close that gap). The refusal tells the model to run
+the checks with bash once the child returns, where each is judged as it
+runs. Acceptance without commands (a level, criteria, a review by another
+agent) stays. The `gate` option itself is also off (`gates`). A single agent launched with `async: true` would run in a detached
+runner process that the keys (fd 3) never reach, so it is refused with a
+reason, and the guard refuses to load in a runner as the backstop. `tasks`
+(parallel) and `chain` (in order) run inside pi's process, async or not.
+Children use the arbiter, any of its models (`modelScope: arbiter/*`), and
+can read pages (pi-web-access loads in every child). Config
+(`packages/subagent-config.json`, and `subagents` in settings): no caps of
+our own (parallelism, task count, spawn budget, depth and run time all at the
+maximum pi-subagents accepts; the arbiter decides what runs at once); off are
+Gist sharing (the only upload), SSH machines, terminal panes, durable
+schedules (routines do that), workflow scripts (model-written JavaScript
+with open network access, outside the classifier; `tasks`/`chain` replace
+them, at most 64 items per call), agent management (the model creating and
+editing agents), gates and the watchdog. The watchdog is also switched off in
+settings (`subagents.watchdog` is a string it can't parse, which disables it
+whatever a project's `.pi/settings.json` says: it reads that file without
+asking about trust, and once on starts the project's own language server).
+pi-subagents' skills and its `council` and `review-loop` prompts aren't
+loaded: they rely on workflow scripts and background single agents, both
+refused here. Worktrees (`worktree: true`) go to
+`~/.local/state/pi-worktrees/<project>`, writable in the sandbox (inside the
+project isn't possible: pi-subagents refuses a worktree root inside the
+checkout). That folder persists and git runs there later, outside the
+sandbox, so at exit `pi.sh` checks it: every `.git` in it must be a
+`gitdir:` file naming an entry under the project's `.git/worktrees`, and
+every such entry's `commondir` must lead back to the project's `.git` (the
+read-only `.git/config` then applies there too); anything else, such as a
+planted `.git` directory whose config sets `core.fsmonitor`, is listed in a
+warning. Per-worktree `config.worktree` files are fingerprinted with
+`.git/config`. Web text a
+child reads makes `remember` ask first; on a resumed session any subagent
+result counts as web text.
+
+**pi-lens** (pilot, beside `lint.ts`). Config `packages/pi-lens.json` and env
+from `pi.sh`: nothing it runs may execute project code or load config that
+is code. Off: tests on write (an agent-written test would run unclassified),
+language servers, formatting and autofix (also as `--no-autoformat=true
+--no-autofix=true`, which a project's `.pi-lens.json` can't undo; the `=true`
+keeps pi from taking the first word of a prompt as their value), knip, madge,
+govulncheck, and every runner that builds, imports or loads project code or
+config: rust-clippy (build scripts, proc macros), eslint, oxlint, stylelint,
+markdownlint (JS config), pyright, mypy (plugins), rubocop, phpstan, sqlfluff,
+vale, prisma-validate, psscriptanalyzer, tflint, terragrunt, go-vet,
+golangci-lint, dotnet-build, javac, dart-analyze, elixir-check, credo,
+gleam-check, zig-check, spotbugs. Left on, pure parsers and linters with
+data-only config: ast-grep, tree-sitter, pi-lens's own rules, ruff,
+shellcheck, shfmt, fish_indent, yamllint, actionlint, hadolint, htmlhint,
+taplo, typos, biome (JSON), clang `-fsyntax-only`, `php -l`, cue vet,
+swiftlint, ktlint, detekt, helm lint/template, trivy config; each runs only if
+it is on PATH. No downloads of tools or language servers, its
+read-before-edit guard off (pi-lens can only block, not warn; pi's
+`edit` already needs the exact old text), caches in the private `/tmp`. On a
+VM without language servers it adds little over `lint.ts` (shellcheck, ruff
+syntax) and repeats some of it; with pyright or typescript-language-server on
+PATH it adds real diagnostics. Keep or drop after a bench comparison.
+
 ## Known gaps
 
 - **Docker** — see above. The classifier judges it; nothing enforces it.
@@ -632,6 +770,13 @@ Measured on 0.84.x with the host policy, before the sandbox:
   web-tainted saves need your OK, but a note the model writes after reading a
   malicious file in the repo (not the web) is only shown, not confirmed.
   Skim `/memories` now and then.
+- **Background subagents** — refused (no keys in a detached runner) until
+  pi-subagents lets an extension hand its runner a payload.
+- **Extensions dropped into the agent dir** — `~/.pi/agent` is an overlay
+  inside the sandbox, so a file the agent writes to `~/.pi/agent/extensions`
+  is gone at exit, but a `/reload` you run in that session would load it.
+- **Undo after other tools** — see Undo: only `edit`/`write` are
+  checkpointed.
 - **pi version bumps** — the classifier relies on pi's `tool_call` hook.
   Bump deliberately: set the version in `npm/package.json`, regenerate the
   lockfile (`npm install --package-lock-only --ignore-scripts` in `npm/`),

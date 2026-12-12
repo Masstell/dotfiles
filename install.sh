@@ -98,6 +98,70 @@ rm -f ~/.local/bin/claude-trusted
 # dotfiles pull. PINNED because the classifier rides on pi's tool_call hook:
 # bump deliberately after re-running pi-code/eval against the new release.
 # ~/.local/bin/pi is the sandbox wrapper, never the bare binary.
+# ---- pi packages from npm ------------------------------------------------------
+# The published pi packages pinned next to pi in pi-code/npm (same lockfile,
+# same `npm ci --ignore-scripts`) are listed in pi's settings as LOCAL PATHS
+# into the installed tree, so pi never runs npm or git for them: nothing is
+# fetched at startup, and nothing the agent writes can add or swap one (the
+# tree is read-only in the sandbox). Their config files live in
+# pi-code/packages and are copied into the agent dir (copies, not links: pi.sh
+# mounts the dotfiles file read-only over each one, and bwrap can't mount over
+# a symlink; pi.sh also copies them for a fresh PI_CODING_AGENT_DIR). Entries
+# under $1 are replaced on every run; other `packages` entries (git packages,
+# your own) are kept.
+#   $1  the node_modules of the current pi build
+pi_npm_packages() {
+    local nm="$1" agent="$HOME/.pi/agent"
+    mkdir -p "$agent/extensions/subagent" "$agent/agents" "$agent/chains"
+    cp -v --remove-destination ~/.dotfiles/pi-code/packages/subagent-config.json "$agent/extensions/subagent/config.json"
+    cp -v --remove-destination ~/.dotfiles/pi-code/packages/web-search.json "$agent/web-search.json"
+    command -v jq >/dev/null || return 0
+    local settings="$agent/settings.json" tmp
+    [ -s "$settings" ] || echo '{}' > "$settings"
+    tmp=$(mktemp "$settings.tmp.XXXXXX")
+    # packages: todo + ask_user_question, subagents, fetch_content, pi-lens.
+    # npmCommand: if anything ever makes pi run npm (pi -e npm:..., a trusted
+    #   project's packages), install scripts stay off.
+    # subagents: children use the arbiter (any of its models, never another
+    #   provider); every child can load pi-web-access (fetch tools; search is
+    #   our web_search, which child-guard.ts gives them); the external-CLI
+    #   agents are off (no credentials here, and the child guard can't load
+    #   into them); researcher and evidence-auditor without source_check,
+    #   which needs pi-web-access's search. pi-subagents' own skills and its
+    #   council and review-loop prompts are left out: they are built on
+    #   workflow scripts and background single agents, both refused here.
+    #   watchdog: deliberately not an object. pi-subagents' watchdog reads a
+    #   project's .pi/settings.json without asking about trust, and once on it
+    #   starts the project's own node_modules/.bin language server; a user
+    #   setting it can't parse switches it off for good ("disabled until the
+    #   config is fixed"), whatever a project says. (settings.json is
+    #   read-only inside the sandbox, see pi.sh.)
+    jq --arg nm "$nm" '
+        def src: if type == "object" then (.source // "") else . end;
+        .packages = ([(.packages // [])[] | select(src | startswith($nm + "/") | not)] + [
+            { source: ($nm + "/@juicesharp/rpiv-todo") },
+            { source: ($nm + "/@juicesharp/rpiv-ask-user-question") },
+            { source: ($nm + "/pi-subagents"), skills: [], prompts: ["-prompts/council.md", "-prompts/review-loop.md"] },
+            { source: ($nm + "/pi-web-access") },
+            { source: ($nm + "/pi-lens") }
+          ])
+        | .npmCommand = ["npm", "--ignore-scripts"]
+        | .subagents = ((.subagents // {}) + {
+            defaultProvider: "arbiter",
+            modelScope: { enforce: true, strict: true, allow: ["arbiter/*"] },
+            defaultSubagentOnlyExtensions: [$nm + "/pi-web-access/dist/index.js"],
+            watchdog: "off: disabled by dotfiles (install.sh)",
+            agentOverrides: ((.subagents.agentOverrides // {}) + {
+              "claude-code": { disabled: true }, "claude-code-writer": { disabled: true },
+              "codex-exec": { disabled: true }, "codex-exec-writer": { disabled: true },
+              "cursor-agent": { disabled: true }, "cursor-agent-writer": { disabled: true },
+              researcher: { tools: ["read", "write", "web_search", "fetch_content", "get_search_content"] },
+              "evidence-auditor": { tools: ["read", "web_search", "fetch_content", "get_search_content"] }
+            })
+          })' "$settings" > "$tmp" && mv "$tmp" "$settings" || rm -f "$tmp"
+}
+# ---- end pi packages from npm --------------------------------------------------
+
 PI_NPM="$DOTFILES_DIR/pi-code/npm"
 PI_ROOT="$HOME/.local/share/pi-agent"
 PI_VERSION=""
@@ -156,6 +220,9 @@ if [ -n "$PI_VERSION" ]; then
                 | .radiusIntroShown = true' \
                 "$PI_SETTINGS" > "$tmp" && mv "$tmp" "$PI_SETTINGS" || rm -f "$tmp"
         fi
+        # ---- pi packages from npm (pi-code/npm + pi-code/packages) ----------
+        pi_npm_packages "$PI_ROOT/current/lib/node_modules"
+        # ---- end pi packages from npm ----------------------------------------
     fi
 fi
 

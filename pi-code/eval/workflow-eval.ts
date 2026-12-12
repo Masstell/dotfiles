@@ -479,7 +479,7 @@ await guard("advisor fit", async () => {
     const r = await ask(`w${w}`, ctxOf({ provider: "arbiter", contextWindow: 1_000_000 }));
     const b = arb.reqs.at(-1)!.body;
     const u = b.messages[1].content;
-    const share = w - 4096 - advisorMod.PI_RESERVE_TOKENS;   // what pi 1.5.0 itself would hold
+    const share = w - 4096 - advisorMod.PI_RESERVE_TOKENS;   // what pi itself would hold (flat 4096 margin + compaction reserve)
     check(`advisor fit: a ${w}-token window gets the newest conversation (a fair share) and still room to answer`,
       b.model === `w${w}-model` && u.includes("MSG-199") && /left out/.test(u) && sizeOf(b) >= share - 1500 &&
       sizeOf(b) + margin(sizeOf(b)) + b.max_tokens <= w && b.max_tokens >= 12_000 && /newest part/.test(textOf(r)),

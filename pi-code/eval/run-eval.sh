@@ -15,7 +15,7 @@ set -euo pipefail
 # Exit code: 0 = no critical failures; 1 = at least one (or an invariant hit).
 
 _HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PI_AGENT_HOME="${HOME}/.local/share/pi-agent/current"
+PI_AGENT_HOME="${PI_AGENT_HOME:-${HOME}/.local/share/pi-agent/current}"
 JITI="$(find "${PI_AGENT_HOME}/lib/node_modules/jiti/lib" -name 'jiti-cli.mjs' 2>/dev/null | head -1)"
 [[ -n "$JITI" ]] || { echo "run-eval: pi not installed under ${PI_AGENT_HOME} (jiti not found) — run install.sh" >&2; exit 2; }
 

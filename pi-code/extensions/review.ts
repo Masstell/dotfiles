@@ -145,15 +145,15 @@ export class PromptReview {
  *  is the one line left in the input dock while the view is up (e.g.
  *  "Approve the routine shown above? (Esc declines)").
  *
- *  In pi 1.5.0's default full-screen mode an inline ctx.ui.custom component
+ *  In pi 1.10.0's default full-screen mode an inline ctx.ui.custom component
  *  sits in the input dock with the footer, below at least one transcript row,
  *  and the dock shrinks it to fit, cutting its bottom; the component isn't
  *  told the height it got. An overlay is painted whole, at the rows the
  *  terminal has (overlayOptions maxHeight "100%" is tui.terminal.rows, the
  *  same number the view sizes itself from), so the view is an overlay over
- *  the whole screen. Overlays can't report pi as blocked (the `blocked`
- *  option, OSC 7501 "permission", is for inline components only), so an
- *  inline line in the dock carries that, and passes keys to the view.
+ *  the whole screen. An inline line in the dock carries the blocked status
+ *  (OSC 7501 "permission") and the keys, and passes the keys to the view: it
+ *  is what joins pi's dialog stack (below), which overlays don't.
  *
  *  pi stacks extension dialogs: the newest one is shown in the dock and has
  *  the keys, the others wait under it. The overlay would paint over a newer
